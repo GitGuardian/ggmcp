@@ -55,7 +55,8 @@ def stdio_env(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     monkeypatch.delenv("GITGUARDIAN_API_URL", raising=False)
     monkeypatch.setenv("GITGUARDIAN_URL", "https://dashboard.gitguardian.com")
     monkeypatch.setenv("GITGUARDIAN_PERSONAL_ACCESS_TOKEN", STDIO_PAT)
-    monkeypatch.setenv("ENABLE_LOCAL_OAUTH", "false")
+    monkeypatch.delenv("ENABLE_LOCAL_OAUTH", raising=False)
+    monkeypatch.setenv("MCP_AUTH_MODE", "env-pat")
 
 
 @pytest.fixture(autouse=True)
@@ -71,7 +72,7 @@ def reset_client_singleton() -> Iterator[None]:
 class TestPatEnvAuthentication:
     """Authentication-source and identity behavior for local stdio sessions."""
 
-    async def test_default_oauth_mode_still_uses_the_env_token_without_a_browser_flow(
+    async def test_pat_alone_selects_env_pat_without_a_browser_flow(
         self,
         stdio_env: None,
         monkeypatch: pytest.MonkeyPatch,
@@ -79,21 +80,20 @@ class TestPatEnvAuthentication:
         mock_token_scopes: Any,
     ) -> None:
         """
-        GIVEN the default local setup (ENABLE_LOCAL_OAUTH unset) with a PAT env var
+        GIVEN a PAT env var with no declared mode or legacy selectors
         WHEN a tool is called
-        THEN the server runs in LOCAL_OAUTH_FLOW mode but the client picks the
-             env token, so no interactive flow is ever needed
+        THEN env-pat is selected and the API receives the env token
         """
 
         async def unexpected_oauth_flow(*_args: Any, **_kwargs: Any) -> None:
             raise AssertionError("interactive OAuth must not start while an env PAT exists")
 
-        monkeypatch.delenv("ENABLE_LOCAL_OAUTH")
+        monkeypatch.delenv("MCP_AUTH_MODE")
         monkeypatch.setattr(client_module, "_run_oauth_flow", unexpected_oauth_flow)
         route = gg_api.get("/incidents/secrets/77").respond(200, json=INCIDENT)
 
         server = build_server()
-        assert server.authentication_mode.value == "LOCAL_OAUTH_FLOW"
+        assert server.authentication_mode.value == "PERSONAL_ACCESS_TOKEN_ENV_VAR"
         async with Client(server) as client:
             result = await client.call_tool("get_internal_incident", {"incident_id": 77})
 
@@ -114,7 +114,7 @@ class TestPatEnvAuthentication:
         """
         stored_pat = "stdio-stored-oauth-pat"
         monkeypatch.delenv("GITGUARDIAN_PERSONAL_ACCESS_TOKEN")
-        monkeypatch.delenv("ENABLE_LOCAL_OAUTH")
+        monkeypatch.setenv("MCP_AUTH_MODE", "local-oauth")
         oauth.FileTokenStorage().save_token(
             "https://dashboard.gitguardian.com",
             {"access_token": stored_pat},
@@ -266,9 +266,8 @@ class TestTransportParity:
             }
 
         for name, value in {
-            "MULTI_TENANCY_ENABLED": "true",
+            "MCP_AUTH_MODE": "oauth-proxy",
             "MCP_PORT": "8000",
-            "MCP_OAUTH_PROXY_ENABLED": "true",
             "MCP_BASE_URL": MCP_BASE_URL,
         }.items():
             monkeypatch.setenv(name, value)

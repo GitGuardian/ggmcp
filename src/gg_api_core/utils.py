@@ -17,15 +17,15 @@ _client_singleton: GitGuardianClient | None = None
 async def get_client(personal_access_token: str | None = None, user_agent: str | None = None) -> GitGuardianClient:
     """Get GitGuardian client for the current context.
 
-    **Single-tenant is the DEFAULT** (local stdio usage).
-    Multi-tenant requires explicit opt-in via MULTI_TENANCY_ENABLED=true.
+    Tenancy is derived from MCP_AUTH_MODE: HTTP modes use each request's
+    token; stdio modes use one process-wide identity.
 
     Authentication modes (in order of precedence):
 
     1. **Explicit PAT provided** → Use it directly, no caching
        - For programmatic usage where caller manages the token
 
-    2. **Multi-tenant mode** (MULTI_TENANCY_ENABLED=true) → Per-request from headers
+    2. **HTTP mode** (oauth-proxy / header) → Per-request from headers
        - Requires MCP_PORT to be set
        - Token MUST come from Authorization header
        - No caching (new client per request)
@@ -33,7 +33,7 @@ async def get_client(personal_access_token: str | None = None, user_agent: str |
     3. **Single-tenant mode** (DEFAULT) → Singleton pattern, token sources:
        a. GITGUARDIAN_PERSONAL_ACCESS_TOKEN env var
        b. Stored OAuth token from previous authentication flow
-       c. ENABLE_LOCAL_OAUTH=true → trigger interactive OAuth flow
+       c. local-oauth mode → trigger interactive OAuth flow
        - Same identity for entire server lifetime
 
     Args:
@@ -45,21 +45,18 @@ async def get_client(personal_access_token: str | None = None, user_agent: str |
         GitGuardianClient: Client instance configured with appropriate authentication
 
     Raises:
-        ValidationError: In multi-tenant mode, if MCP_PORT not set or Authorization header missing
+        ValueError: If authentication configuration is invalid
+        ValidationError: In HTTP mode, if the Authorization header is missing
         RuntimeError: In single-tenant mode, if no token source is available
     """
+    mode = get_settings().validate_auth_mode()
+
     # 1. Explicit PAT provided - caller manages the token (no caching, no automatic refresh)
     if personal_access_token:
         return GitGuardianClient(personal_access_token=personal_access_token, user_agent=user_agent)
 
-    # 2. Multi-tenant mode (explicit opt-in via MULTI_TENANCY_ENABLED=true) : no caching, no automatic refresh
-    settings = get_settings()
-    if settings.is_multi_tenant:
-        if not settings.mcp_port:
-            raise ValidationError(
-                "MULTI_TENANCY_ENABLED=true requires MCP_PORT to be set. "
-                "Multi-tenant mode only works with HTTP transport."
-            )
+    # 2. HTTP modes: a fresh client under the token carried by this request.
+    if mode.is_multi_tenant:
         token = _get_token_from_request_headers()
         return GitGuardianClient(personal_access_token=token, user_agent=user_agent)
 

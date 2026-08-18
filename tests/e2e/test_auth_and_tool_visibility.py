@@ -194,6 +194,7 @@ class TestScopeBasedToolVisibility:
         assert token_requests[0].headers["Authorization"] == f"Token {TEST_PAT}"
         assert token_requests[0].headers["X-Privacy-Mode"] == "true"
 
+    @pytest.mark.parametrize("remote_env", ["oauth-proxy", "header"], indirect=True)
     async def test_tool_visibility_is_isolated_between_tenants_on_one_server(self, mcp_client, gg_api):
         """
         GIVEN two tenants with different token scopes using the same server
@@ -241,6 +242,7 @@ class TestScopeBasedToolVisibility:
         assert first == second == EXPECTED_FULL_TOOL_CATALOG
         assert token_route.call_count - lookups_after_first == new_lookups
 
+    @pytest.mark.parametrize("remote_env", ["oauth-proxy", "header"], indirect=True)
     async def test_concurrent_requests_keep_tenant_context_isolated(self, mcp_client, gg_api):
         """
         GIVEN two tenants making overlapping discovery and tool requests
