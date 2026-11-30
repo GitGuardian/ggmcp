@@ -126,6 +126,7 @@ class RequestLoggingContextMiddleware(Middleware):
                 extra={
                     "mcp_method": method,
                     "status": "error",
+                    "failure_kind": "expected" if is_expected_tool_failure(exc, method=method) else "unexpected",
                     "duration_ms": round((time.perf_counter() - start) * 1000),
                     **classify_failure(exc, method=context.method),
                 },

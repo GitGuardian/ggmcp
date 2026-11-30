@@ -30,6 +30,8 @@ except ImportError:
 import httpx
 from fastmcp.exceptions import NotFoundError, ToolError
 from fastmcp.exceptions import ValidationError as ArgumentValidationError
+from mcp.shared.exceptions import MCPError
+from mcp.types import METHOD_NOT_FOUND
 
 from .sanitization import SENSITIVE_DATA_PLACEHOLDER, scrub_by_name, scrub_by_value, scrub_mapping
 from .scopes import MissingScopesError
@@ -267,6 +269,7 @@ def is_expected_tool_failure(exception: BaseException, *, method: str | None = N
     """Whether a failed tool call is a refusal the caller can act on rather than a defect.
 
     Tool lookup refusals require an explicit ``tools/call`` method.
+    Disabled listen refusals require ``subscriptions/listen`` and METHOD_NOT_FOUND.
 
     Expected: invalid arguments, a ToolError a tool raises on purpose (one with
     no underlying exception), a tool lookup refusal during tools/call, missing scopes, and a 4xx
@@ -282,6 +285,8 @@ def is_expected_tool_failure(exception: BaseException, *, method: str | None = N
     # FastMCP shares this exception type across tools, resources and prompts.
     # The request operation gives the lookup context independently of error wording.
     if method == "tools/call" and isinstance(root, NotFoundError):
+        return True
+    if method == "subscriptions/listen" and isinstance(root, MCPError) and root.code == METHOD_NOT_FOUND:
         return True
     if isinstance(root, httpx.HTTPStatusError):
         status = root.response.status_code
