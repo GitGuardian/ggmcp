@@ -14,9 +14,12 @@ from typing import Any
 from urllib.parse import urlparse
 
 import httpx
+from fastmcp.exceptions import NotFoundError, ToolError
+from fastmcp.exceptions import ValidationError as ArgumentValidationError
+from mcp.shared.exceptions import MCPError
+from mcp.types import METHOD_NOT_FOUND
 
 from gg_api_core.scopes import MissingScopesError
-from gg_api_core.sentry_integration import is_expected_tool_failure
 
 __all__ = [
     "DownstreamStats",
@@ -193,7 +196,8 @@ def record_truncation() -> None:
         stats.truncated = True
 
 
-_SERVER_FAULT_CLIENT_CODES = frozenset({408, 429})
+# Upstream 408/429 responses indicate slowness or overload and remain server faults.
+_CLIENT_FAULT_HTTP_STATUSES = frozenset(range(400, 500)) - {408, 429}
 
 
 def _qualified_name(exc: BaseException) -> str:
@@ -245,8 +249,37 @@ def _gg_error_code(response: httpx.Response) -> str | None:
 
 
 def classify_failure(exc: BaseException, *, method: str | None = None) -> dict[str, Any]:
-    """Turn an exception and its request operation into status and ownership fields."""
-    expected = is_expected_tool_failure(exc, method=method)
+    """Apply the shared failure policy for protocol logs, tool logs, and Sentry.
+
+    Expectedness follows validation and root-cause rules. HTTP ownership follows
+    the first upstream response found, including inside exception groups.
+    """
+    # Follow causes, respecting cycles and context severed by `raise ... from None`.
+    chain: list[BaseException] = []
+    current: BaseException | None = exc
+    while current is not None and all(current is not seen for seen in chain):
+        chain.append(current)
+        if current.__cause__ is not None:
+            current = current.__cause__
+        elif current.__suppress_context__:
+            current = None
+        else:
+            current = current.__context__
+
+    # Add expected-refusal rules here; logging and Sentry consume the same result.
+    root = chain[-1]
+    if any(isinstance(link, ArgumentValidationError) for link in chain):
+        expected = True
+    elif isinstance(root, httpx.HTTPStatusError):
+        expected = root.response.status_code in _CLIENT_FAULT_HTTP_STATUSES
+    elif method == "tools/call" and isinstance(root, NotFoundError):
+        expected = True
+    elif method == "subscriptions/listen" and isinstance(root, MCPError) and root.code == METHOD_NOT_FOUND:
+        expected = True
+    else:
+        # ToolError subclasses can represent defects such as malformed responses.
+        expected = type(root) is ToolError or isinstance(root, MissingScopesError)
+
     failure: dict[str, Any] = {
         "error_class": _qualified_name(exc),
         "fault": "client" if expected else "server",
@@ -262,7 +295,7 @@ def classify_failure(exc: BaseException, *, method: str | None = None) -> dict[s
     response = status_error.response
     status = response.status_code
     failure["upstream_status"] = status
-    failure["fault"] = "client" if 400 <= status < 500 and status not in _SERVER_FAULT_CLIENT_CODES else "server"
+    failure["fault"] = "client" if status in _CLIENT_FAULT_HTTP_STATUSES else "server"
 
     code = _gg_error_code(response)
     if code:
