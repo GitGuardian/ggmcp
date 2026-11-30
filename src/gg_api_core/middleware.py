@@ -223,7 +223,8 @@ class ScopeFilteringMiddleware(Middleware):
             else:
                 filtered_tools.append(tool)
 
-        logger.info(
+        logger.log(
+            logging.INFO if hidden else logging.DEBUG,
             "list_tools",
             extra={
                 "tools_exposed": len(filtered_tools),
