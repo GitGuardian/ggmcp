@@ -13,7 +13,10 @@ from dataclasses import dataclass, field
 from typing import Any
 from urllib.parse import urlparse
 
-from gg_api_core.failures import classify_failure
+import httpx
+
+from gg_api_core.scopes import MissingScopesError
+from gg_api_core.sentry_integration import is_expected_tool_failure
 
 __all__ = [
     "DownstreamStats",
@@ -188,6 +191,84 @@ def record_truncation() -> None:
     stats = _downstream_stats.get()
     if stats is not None:
         stats.truncated = True
+
+
+_SERVER_FAULT_CLIENT_CODES = frozenset({408, 429})
+
+
+def _qualified_name(exc: BaseException) -> str:
+    cls = type(exc)
+    module = getattr(cls, "__module__", "")
+    return cls.__name__ if module in ("builtins", "") else f"{module}.{cls.__name__}"
+
+
+def _find_status_error(exc: BaseException, _seen: set[int] | None = None) -> httpx.HTTPStatusError | None:
+    """Find an HTTP status error through causes and exception groups."""
+    seen = _seen if _seen is not None else set()
+    current: BaseException | None = exc
+    while current is not None and id(current) not in seen:
+        if isinstance(current, httpx.HTTPStatusError):
+            return current
+        seen.add(id(current))
+
+        if isinstance(current, BaseExceptionGroup):
+            for nested in current.exceptions:
+                found = _find_status_error(nested, seen)
+                if found is not None:
+                    return found
+
+        if current.__cause__ is not None:
+            current = current.__cause__
+        elif current.__suppress_context__:
+            current = None
+        else:
+            current = current.__context__
+    return None
+
+
+_GG_ERROR_CODE_MAX_LENGTH = 64
+
+
+def _gg_error_code(response: httpx.Response) -> str | None:
+    """Read a bounded machine error code without logging ``detail`` prose."""
+    try:
+        body = response.json()
+    except Exception:
+        return None
+    if not isinstance(body, dict):
+        return None
+    for key in ("code", "error"):
+        value = body.get(key)
+        if isinstance(value, str) and value and len(value) <= _GG_ERROR_CODE_MAX_LENGTH:
+            return value
+    return None
+
+
+def classify_failure(exc: BaseException, *, method: str | None = None) -> dict[str, Any]:
+    """Turn an exception and its request operation into status and ownership fields."""
+    expected = is_expected_tool_failure(exc, method=method)
+    failure: dict[str, Any] = {
+        "error_class": _qualified_name(exc),
+        "fault": "client" if expected else "server",
+        "failure_kind": "expected" if expected else "unexpected",
+    }
+    if isinstance(exc, MissingScopesError):
+        failure["missing_scopes"] = exc.missing_scopes
+
+    status_error = _find_status_error(exc)
+    if status_error is None:
+        return failure
+
+    response = status_error.response
+    status = response.status_code
+    failure["upstream_status"] = status
+    failure["fault"] = "client" if 400 <= status < 500 and status not in _SERVER_FAULT_CLIENT_CODES else "server"
+
+    code = _gg_error_code(response)
+    if code:
+        failure["gg_error_code"] = code
+
+    return failure
 
 
 def derive_client_identity(client_info: Any, protocol_version: Any = None) -> dict[str, Any]:

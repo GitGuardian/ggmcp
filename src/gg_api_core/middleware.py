@@ -16,8 +16,8 @@ from fastmcp.tools import Tool, ToolResult
 from typing_extensions import override
 
 from gg_api_core.client import DownstreamUnauthorizedError, caused_by_downstream_401
-from gg_api_core.failures import classify_failure
 from gg_api_core.log_context import (
+    classify_failure,
     derive_client_identity,
     resolve_caller_identity,
     track_downstream_calls,
@@ -127,7 +127,7 @@ class RequestLoggingContextMiddleware(Middleware):
                     "mcp_method": method,
                     "status": "error",
                     "duration_ms": round((time.perf_counter() - start) * 1000),
-                    **classify_failure(exc, method=method),
+                    **classify_failure(exc, method=context.method),
                 },
             )
             raise
