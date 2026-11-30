@@ -44,12 +44,14 @@ def check_advice(kind: IncidentKind) -> str:
 
 
 def incident_reader(
-    client: GitGuardianClient, kind: IncidentKind, incident_id: int
+    client: GitGuardianClient, kind: IncidentKind, incident_id: int, *, retry_on_rate_limit: bool = True
 ) -> Callable[[], Awaitable[dict[str, Any]]]:
     """A call that reads the incident as it is now."""
     if kind == "public":
         return lambda: client.get_public_incident(incident_id)
-    return lambda: client.get_incident(incident_id=incident_id, with_occurrences=0)
+    return lambda: client.get_incident(
+        incident_id=incident_id, with_occurrences=0, retry_on_rate_limit=retry_on_rate_limit
+    )
 
 
 async def apply_or_confirm(

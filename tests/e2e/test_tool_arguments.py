@@ -45,7 +45,8 @@ class TestTopLevelArguments:
             "with_occurrences",
             "with_history",
         }
-        assert schemas["resolve_internal_incident"]["required"] == ["incident_id", "secret_revoked"]
+        assert schemas["resolve_internal_incident"]["required"] == ["secret_revoked"]
+        assert schemas["ignore_internal_incident"]["required"] == ["ignore_reason"]
         assert schemas["scan_secrets"]["required"] == ["documents"]
         assert "required" not in schemas["list_internal_incidents"]
 

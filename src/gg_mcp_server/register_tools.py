@@ -48,6 +48,7 @@ from gg_api_core.tools.incident_locations import (
 )
 from gg_api_core.tools.incident_severity import set_internal_incident_severity, set_public_incident_severity
 from gg_api_core.tools.incident_status import (
+    MAX_BULK_INCIDENTS,
     ignore_internal_incident,
     ignore_public_incident,
     reopen_internal_incident,
@@ -310,18 +311,28 @@ def register_tools(mcp: AbstractGitGuardianFastMCP) -> None:
 
     mcp.tool(
         resolve_internal_incident,
-        description="(Internal incidents only; for Public Monitoring use resolve_public_incident) Resolve an internal secret incident. "
-        "secret_revoked must come from the user: ask whether the secret was revoked or rotated. Returns the "
-        "incident's new status and the incident.",
+        description="(Internal incidents only; for Public Monitoring use resolve_public_incident) Resolve internal secret incidents. "
+        f"Provide incident_id or incident_ids (1–{MAX_BULK_INCIDENTS} distinct IDs). "
+        "secret_revoked applies to every selected incident and must come from the user: ask whether the secrets "
+        "were revoked or rotated. A single-ID call returns the incident and new status. A batch returns results "
+        "per ID, including changed=false for already resolved incidents and errors for failures or uncertain writes. "
+        "Partial failures continue; a 429 stops the batch and marks remaining IDs skipped. "
+        "A rejected token asks the client to reauthenticate. "
+        "Each incident uses its own API request; writes are never retried.",
         required_scopes=["incidents:write"],
         annotations=CHANGES_INCIDENT_STATE,
     )
 
     mcp.tool(
         ignore_internal_incident,
-        description="(Internal incidents only; for Public Monitoring use ignore_public_incident) Ignore an internal secret incident. "
-        "The ignore_reason must come from the user: ask, do not choose. Returns the incident's new status and the "
-        "incident.",
+        description="(Internal incidents only; for Public Monitoring use ignore_public_incident) Ignore internal secret incidents. "
+        f"Provide incident_id or incident_ids (1–{MAX_BULK_INCIDENTS} distinct IDs). "
+        "The ignore_reason applies to every selected incident and must come from the user: ask, do not choose. "
+        "A single-ID call returns the incident and new status. A batch returns results per ID, including "
+        "changed=false for already ignored incidents and errors for failures or uncertain writes. "
+        "Partial failures continue; a 429 stops the batch and marks remaining IDs skipped. "
+        "A rejected token asks the client to reauthenticate. "
+        "Each incident uses its own API request; writes are never retried.",
         required_scopes=["incidents:write"],
         annotations=CHANGES_INCIDENT_STATE,
     )

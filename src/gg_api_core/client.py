@@ -620,6 +620,7 @@ class GitGuardianClient:
         *,
         privacy_mode: bool = True,
         return_response: bool = False,
+        retry_on_rate_limit: bool = True,
         **kwargs: Any,
     ) -> Any:
         """Make a request to the GitGuardian API (generic method).
@@ -631,6 +632,8 @@ class GitGuardianClient:
                 Opt-out requests do not follow redirects or log response bodies.
             return_response: Return the successful httpx.Response instead of its parsed
                 body, for callers that also need the headers.
+            retry_on_rate_limit: Retry rate-limited reads. Batch write read-backs disable
+                this so a 429 stops the batch immediately.
             **kwargs: Additional arguments to pass to requests
 
         Returns:
@@ -689,6 +692,7 @@ class GitGuardianClient:
                 if (
                     method.upper() == "GET"
                     and response.status_code in _RETRYABLE_READ_STATUSES
+                    and (response.status_code != 429 or retry_on_rate_limit)
                     and retry_count < max_retries
                     and (wait_time := _retry_delay_seconds(response, retry_count + 1)) is not None
                 ):
@@ -1037,12 +1041,15 @@ class GitGuardianClient:
         self,
         incident_id: int,
         with_occurrences: int = 20,
+        *,
+        retry_on_rate_limit: bool = True,
     ) -> dict[str, Any]:
         """Get detailed information about a specific incident.
 
         Args:
             incident_id: ID of the incident to retrieve
             with_occurrences: Number of occurrences to retrieve (0-100, default: 20)
+            retry_on_rate_limit: Whether to wait and retry a 429 response (default: True)
 
         Returns:
             Detailed incident data including occurrences
@@ -1051,7 +1058,9 @@ class GitGuardianClient:
         params: dict[str, Any] = {}
         if with_occurrences != 20:
             params["with_occurrences"] = with_occurrences
-        return await self._request_get(f"/incidents/secrets/{incident_id}", params=params)
+        return await self._request_get(
+            f"/incidents/secrets/{incident_id}", params=params, retry_on_rate_limit=retry_on_rate_limit
+        )
 
     async def get_current_token_info(self) -> dict[str, Any]:
         """Get information about the current API token.
