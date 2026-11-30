@@ -206,6 +206,7 @@ def init_sentry() -> bool:
             traces_sample_rate=traces_sample_rate,
             profiles_sample_rate=profiles_sample_rate,
             integrations=[logging_integration],
+            in_app_include=["gg_api_core", "gg_mcp_server"],
             include_local_variables=False,
             max_request_body_size="never",
             before_send=_before_send_event,
