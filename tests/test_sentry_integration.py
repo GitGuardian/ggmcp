@@ -4,6 +4,8 @@ import subprocess
 import sys
 from pathlib import Path
 
+import pytest
+
 from gg_api_core.sanitization import SENSITIVE_DATA_PLACEHOLDER
 from gg_api_core.sentry_integration import _before_send_event, _before_send_transaction
 from tests.helpers.sentry_mcp_transaction_probe import RAW_DOCUMENT
@@ -209,3 +211,20 @@ def test_error_event_redacts_the_input_a_validation_error_quotes():
     value = outgoing["exception"]["values"][0]["value"]
     assert "pasted-secret" not in value
     assert f"[type=int_parsing, input_value={SENSITIVE_DATA_PLACEHOLDER}, input_type=str]" in value
+
+
+@pytest.mark.parametrize("before_send", [_before_send_event, _before_send_transaction], ids=["error", "transaction"])
+def test_mcp_http_transaction_uses_a_stable_route_name(before_send):
+    event = {"transaction": "http://worker-a:8000/mcp", "transaction_info": {"source": "url"}}
+
+    outgoing = before_send(event, {})
+
+    assert outgoing["transaction"] == "/mcp"
+    assert outgoing["transaction_info"]["source"] == "route"
+
+
+@pytest.mark.parametrize("before_send", [_before_send_event, _before_send_transaction], ids=["error", "transaction"])
+def test_other_transaction_names_are_preserved(before_send):
+    event = {"transaction": "http://worker-a:8000/register", "transaction_info": {"source": "custom"}}
+
+    assert before_send(event, {}) == event
