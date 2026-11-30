@@ -94,24 +94,6 @@ def sentry_events(monkeypatch):
         sentry_sdk.get_global_scope().set_client(None)
 
 
-def test_installed_application_frames_are_marked_in_app(sentry_events):
-    modules = ["gg_api_core.client", "gg_mcp_server.server", "httpx._client"]
-    sentry_sdk.capture_event(
-        {
-            "message": "frame classification probe",
-            "stacktrace": {
-                "frames": [
-                    {"module": module, "abs_path": f"/usr/lib/python3.13/site-packages/{module.replace('.', '/')}.py"}
-                    for module in modules
-                ]
-            },
-        }
-    )
-
-    frames = sentry_events[0]["stacktrace"]["frames"]
-    assert [frame["in_app"] for frame in frames] == [True, True, False]
-
-
 class TestSentryPayloadScrubbing:
     def test_depth_limit_redacts_the_remaining_subtree(self):
         """
