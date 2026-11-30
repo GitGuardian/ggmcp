@@ -439,6 +439,116 @@ class TestSharedIncidentFilters:
         # The existing echo omits zero occurrence/day floors even though the API receives them.
         assert tool_output(result)["applied_filters"] == expected_echo
 
+    @pytest.mark.parametrize(
+        ("filters", "expected_query"),
+        [
+            pytest.param(
+                {"source_type": ["github"]},
+                {"source_type__in": "gh_repository,ghe_repository"},
+                id="source-type-covering-two",
+            ),
+            pytest.param(
+                {"source_type": ["gitlab", "slack", "servicenow", "aws_ecr"]},
+                {"source_type__in": "gl_project,slack_channel,servicenow_table,aws_ecr_repository"},
+                id="source-types-renamed",
+            ),
+            pytest.param(
+                {"source_type": ["sharepoint_online", "sharepoint_online_drive", "custom_source"]},
+                {"source_type__in": "sharepoint_online_drive,sharepoint_online_pages,custom_source"},
+                id="source-types-sent-once",
+            ),
+            pytest.param(
+                {"integration": ["github", "github_enterprise_server", "gitlab"]},
+                {"integration__in": "gh,ghe,gl"},
+                id="integrations-renamed",
+            ),
+            pytest.param(
+                {"integration": ["bitbucket", "bitbucket_cloud", "azure_devops", "slack"]},
+                {"integration__in": "bb,bb_cloud,ado,slack"},
+                id="integrations-renamed-and-kept",
+            ),
+            pytest.param(
+                {"issue_tracker": ["jira_cloud_notifier", "jira_data_center_notifier", "servicenow"]},
+                {"issue_tracker__in": "jira_cloud_notifier,jira_data_center_notifier,servicenow"},
+                id="issue-tracker",
+            ),
+            pytest.param(
+                {"public_exposure": ["source_publicly_visible", "public_incident_linked", "leaked_outside_perimeter"]},
+                {"public_exposure__in": "source_publicly_visible,public_incident_linked,leaked_outside_perimeter"},
+                id="public-exposure",
+            ),
+            pytest.param(
+                {"source_criticality": ["critical", "high", "medium", "low", "unknown"]},
+                {"source_criticality__in": "critical,high,medium,low,unknown"},
+                id="source-criticality",
+            ),
+            pytest.param({"presence": ["present", "removed"]}, {"presence__in": "present,removed"}, id="presence"),
+            pytest.param(
+                {"secret_manager_type": ["hashicorpvault", "none"]},
+                {"secret_manager_type__in": "hashicorpvault,NONE"},
+                id="secret-manager-type",
+            ),
+            pytest.param(
+                {"source_type": "GitHub", "integration": "GitLab", "presence": "Present"},
+                {"source_type__in": "gh_repository,ghe_repository", "integration__in": "gl", "presence__in": "present"},
+                id="single-values-in-any-case",
+            ),
+        ],
+    )
+    async def test_closed_vocabulary_filters_are_sent_in_the_endpoint_vocabulary(
+        self, mcp_client, gg_api, mock_token_scopes, tool_name, filters, expected_query
+    ):
+        """
+        GIVEN filters whose values are a closed vocabulary, some named differently by the endpoint
+        WHEN either internal incident tool is called
+        THEN the endpoint receives exactly its own values for them
+        """
+        route = gg_api.get(INCIDENT_ENDPOINTS[tool_name]).respond(
+            200, json={"results": [], "count": 0, "next": None, "previous": None}
+        )
+
+        await call_tool(mcp_client, tool_name, {**NO_DEFAULT_FILTERS, **filters})
+
+        pagination = (
+            {"page": "1", "page_size": "20", "ordering": "-date"} if tool_name == "list_internal_incidents" else {}
+        )
+        assert sent_params(route) == {**pagination, **expected_query}
+
+    @pytest.mark.parametrize(
+        ("field", "value", "allowed"),
+        [
+            pytest.param("source_type", "unicorn", "'github'", id="source-type"),
+            pytest.param("source_type", "gh_repository", "'github'", id="source-type-endpoint-name"),
+            pytest.param("integration", "unicorn", "'github_enterprise_server'", id="integration"),
+            pytest.param("integration", "gh", "'github_enterprise_server'", id="integration-endpoint-name"),
+            pytest.param("issue_tracker", "jira", "'jira_cloud_notifier'", id="issue-tracker"),
+            pytest.param("public_exposure", "public", "'leaked_outside_perimeter'", id="public-exposure"),
+            pytest.param("source_criticality", "info", "'critical'", id="source-criticality"),
+            pytest.param("presence", "unicorn", "'present' or 'removed'", id="presence"),
+            pytest.param("secret_manager_type", "vault", "'hashicorpvault'", id="secret-manager-type"),
+            pytest.param("severity", "blocker", "'critical'", id="severity"),
+            pytest.param("validity", "not_checked", "'unknown'", id="validity"),
+            pytest.param("status", "OPENED", "'TRIGGERED'", id="status"),
+        ],
+    )
+    async def test_a_value_outside_a_closed_vocabulary_is_refused_before_the_api(
+        self, mcp_client, gg_api, mock_token_scopes, tool_name, field, value, allowed
+    ):
+        """
+        GIVEN one supported and one unsupported value for a closed-vocabulary filter
+        WHEN either internal incident tool is called
+        THEN the call fails naming the filter and its allowed values, and the incidents API is never queried
+        """
+        route = gg_api.get(INCIDENT_ENDPOINTS[tool_name]).respond(200, json={"results": [], "count": 0})
+        supported = {"status": "RESOLVED", "severity": "high", "validity": "valid"}.get(field)
+
+        result = await call_tool(mcp_client, tool_name, {field: [supported, value] if supported else [value]})
+
+        error = tool_error_text(result)
+        assert f"Invalid arguments for tool '{tool_name}': {field}." in error
+        assert allowed in error
+        assert not route.called
+
     async def test_mine_conflicting_with_assignee_id_short_circuits(
         self, mcp_client, gg_api, mock_token_scopes, tool_name
     ):

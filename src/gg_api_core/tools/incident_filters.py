@@ -48,6 +48,156 @@ DEFAULT_SEVERITIES: list[Severity] = ["critical", "high", "medium", "unknown"]  
 DEFAULT_STATUSES: list[Status] = ["TRIGGERED", "ASSIGNED", "RESOLVED"]  # Exclude IGNORED
 DEFAULT_VALIDITIES: list[Validity] = ["valid", "failed_to_check", "no_checker", "unknown"]  # Exclude INVALID
 EMPTY_LIST_NOTE = "Pass [] for no filter."
+
+# The closed vocabularies below are the values /incidents-for-mcp accepts, under the names
+# the agent sees. Where the endpoint names a value differently, a *_TO_API table holds the
+# translation and build_incident_query applies it.
+
+# The source types of the public API, as list_sources returns them. The endpoint filters on
+# its own source types, and one public name can cover several of them.
+SourceType = Literal[
+    "github",
+    "gitlab",
+    "bitbucket",
+    "bitbucket_cloud",
+    "azure_devops",
+    "gerrit_repository",
+    "github_v2_repository",
+    "slack",
+    "microsoft_teams",
+    "jira_cloud",
+    "jira_data_center",
+    "servicenow",
+    "linear_team",
+    "confluence_cloud",
+    "confluence_data_center",
+    "notion_workspace",
+    "aws_ecr",
+    "azure_cr",
+    "docker_hub",
+    "google_artifact",
+    "jfrog_artifact",
+    "red_hat_quay",
+    "aws_ecr_v2_repository",
+    "azure_cr_v2_repository",
+    "docker_hub_v2_repository",
+    "google_artifact_v2_repository",
+    "harbor_repository",
+    "jfrog_container_registry_v2_repository",
+    "red_hat_quay_v2_repository",
+    "jfrog_package",
+    "sharepoint_online",
+    "sharepoint_online_drive",
+    "sharepoint_online_pages",
+    "microsoft_onedrive",
+    "aws_s3_bucket",
+    "custom_source",
+    "endpoints",
+    "nhi_source",
+]
+SOURCE_TYPE_TO_API: dict[str, tuple[str, ...]] = {
+    "github": ("gh_repository", "ghe_repository"),
+    "gitlab": ("gl_project",),
+    "bitbucket": ("bb_repository",),
+    "bitbucket_cloud": ("bb_cloud_repository",),
+    "azure_devops": ("ado_repository",),
+    "slack": ("slack_channel",),
+    "microsoft_teams": ("microsoft_teams_channel",),
+    "jira_cloud": ("jira_cloud_project",),
+    "jira_data_center": ("jira_data_center_project",),
+    "servicenow": ("servicenow_table",),
+    "confluence_cloud": ("confluence_cloud_space",),
+    "confluence_data_center": ("confluence_data_center_space",),
+    "aws_ecr": ("aws_ecr_repository",),
+    "azure_cr": ("azure_cr_repository",),
+    "docker_hub": ("docker_hub_repository",),
+    "google_artifact": ("google_artifact_repository",),
+    "jfrog_artifact": ("jfrog_artifact_repository",),
+    "red_hat_quay": ("red_hat_quay_repository",),
+    "sharepoint_online": ("sharepoint_online_drive", "sharepoint_online_pages"),
+}
+
+# Integration names. The endpoint keeps short names for the version control integrations.
+Integration = Literal[
+    "github",
+    "github_enterprise_server",
+    "gitlab",
+    "bitbucket",
+    "bitbucket_cloud",
+    "azure_devops",
+    "gerrit",
+    "github_v2",
+    "slack",
+    "microsoft_teams",
+    "jira_cloud",
+    "jira_data_center",
+    "servicenow",
+    "linear",
+    "confluence_cloud",
+    "confluence_data_center",
+    "notion",
+    "aws_ecr",
+    "azure_cr",
+    "docker_hub",
+    "google_artifact",
+    "jfrog_artifact",
+    "red_hat_quay",
+    "aws_ecr_v2",
+    "azure_cr_v2",
+    "docker_hub_v2",
+    "google_artifact_v2",
+    "harbor",
+    "jfrog_container_registry_v2",
+    "red_hat_quay_v2",
+    "jfrog_package_registry",
+    "sharepoint_online",
+    "microsoft_onedrive",
+    "aws_s3",
+    "custom_sources",
+    "endpoints",
+    "nhi_sources",
+]
+INTEGRATION_TO_API: dict[str, tuple[str, ...]] = {
+    "github": ("gh",),
+    "github_enterprise_server": ("ghe",),
+    "gitlab": ("gl",),
+    "bitbucket": ("bb",),
+    "bitbucket_cloud": ("bb_cloud",),
+    "azure_devops": ("ado",),
+}
+
+IssueTracker = Literal["jira_cloud_notifier", "jira_data_center_notifier", "servicenow"]
+PublicExposure = Literal["source_publicly_visible", "public_incident_linked", "leaked_outside_perimeter"]
+SourceCriticality = Literal["critical", "high", "medium", "low", "unknown"]
+Presence = Literal["present", "removed"]
+SecretManagerType = Literal[
+    "hashicorpvault",
+    "awssecretsmanager",
+    "azurekeyvault",
+    "gcpsecretmanager",
+    "cyberarksaas",
+    "cyberarkselfhosted",
+    "akeyless",
+    "delineasecretserver",
+    "none",
+]
+SECRET_MANAGER_TYPE_TO_API: dict[str, tuple[str, ...]] = {"none": ("NONE",)}
+
+# The filters whose values are matched whatever their case.
+LOWERCASE_FILTERS = frozenset(
+    {
+        "severity",
+        "validity",
+        "source_type",
+        "source_criticality",
+        "presence",
+        "public_exposure",
+        "integration",
+        "issue_tracker",
+        "secret_manager_type",
+    }
+)
+
 STATUS_DESCRIPTION = (
     "Filter by status: TRIGGERED (unassigned active), ASSIGNED (assigned active), RESOLVED, IGNORED. "
     f"Default excludes IGNORED. {EMPTY_LIST_NOTE}"
@@ -135,13 +285,16 @@ class IncidentFilters(BaseModel):
         default=None,
         description="Filter by source ID(s). Can be obtained using the list_sources tool.",
     )
-    source_type: list[str] | None = Field(
+    source_type: list[SourceType] | None = Field(
         default=None,
-        description="Filter by source type (e.g., 'github', 'gitlab', 'bitbucket')",
+        description=(
+            "Filter by the type of source the secret was found in, as list_sources names it. "
+            "github covers GitHub.com and GitHub Enterprise Server."
+        ),
     )
-    source_criticality: list[str] | None = Field(
+    source_criticality: list[SourceCriticality] | None = Field(
         default=None,
-        description="Filter by source criticality. Values: critical, high, medium, low, unknown",
+        description="Filter by the criticality of the source the secret was found in.",
     )
 
     # Occurrence and presence filters
@@ -149,9 +302,9 @@ class IncidentFilters(BaseModel):
         default=None,
         description="Filter incidents with at least this many occurrences",
     )
-    presence: list[str] | None = Field(
+    presence: list[Presence] | None = Field(
         default=None,
-        description="Filter by occurrence presence status. Values: present, removed",
+        description="Filter by whether the incident has occurrences still present in, or removed from, their source.",
     )
 
     # Date filters
@@ -169,19 +322,22 @@ class IncidentFilters(BaseModel):
         default=DEFAULT_EXCLUDED_TAGS,
         description="Exclude incidents with these tag names. Default excludes TEST_FILE, FALSE_POSITIVE, and CHECK_RUN_SKIP_* tags.",
     )
-    public_exposure: list[str] | None = Field(
+    public_exposure: list[PublicExposure] | None = Field(
         default=None,
-        description="Filter by public exposure. Values: source_publicly_visible, public_incident_linked, leaked_outside_perimeter",
+        description="Filter by how the secret is exposed publicly.",
     )
 
     # Integration filters
-    integration: list[str] | None = Field(
+    integration: list[Integration] | None = Field(
         default=None,
-        description="Filter by integration type (e.g., 'github', 'gitlab', 'slack')",
+        description=(
+            "Filter by the integration the secret was found through. "
+            "github is GitHub.com, github_enterprise_server is GitHub Enterprise Server."
+        ),
     )
-    issue_tracker: list[str] | None = Field(
+    issue_tracker: list[IssueTracker] | None = Field(
         default=None,
-        description="Filter by issue tracker type. Values: jira_cloud_notifier, jira_data_center_notifier, servicenow",
+        description="Filter to incidents with a ticket in one of these issue trackers.",
     )
 
     # Boolean filters
@@ -203,9 +359,9 @@ class IncidentFilters(BaseModel):
     )
 
     # Vault/Secret Manager filters
-    secret_manager_type: list[str] | None = Field(
+    secret_manager_type: list[SecretManagerType] | None = Field(
         default=None,
-        description="Filter by vault type. Values: hashicorpvault, awssecretsmanager, azurekeyvault, gcpsecretmanager, cyberarksaas, cyberarkselfhosted, akeyless, delineasecretserver",
+        description="Filter by the type of vault the secret is stored in. none matches secrets stored in no vault.",
     )
     secret_manager_instance: list[NumericId] | None = Field(
         default=None,
@@ -294,13 +450,13 @@ class IncidentFilters(BaseModel):
     )
     @classmethod
     def coerce_to_list(cls, v: Any, info: ValidationInfo) -> list[Any] | None:
-        """Convert single values to lists, and statuses, severities and validities to their case."""
+        """Convert single values to lists, and the values of a closed vocabulary to its case."""
         if v is None:
             return None
         values = v if isinstance(v, list) else [v]
         if info.field_name == "status":
             return [value.upper() if isinstance(value, str) else value for value in values]
-        if info.field_name in ("severity", "validity"):
+        if info.field_name in LOWERCASE_FILTERS:
             return [value.lower() if isinstance(value, str) else value for value in values]
         return values
 
@@ -408,6 +564,13 @@ async def resolve_assignee(client: GitGuardianClient, params: IncidentFilters) -
     return params.assignee_id, None
 
 
+def _to_api(values: list[Any] | None, translation: dict[str, tuple[str, ...]]) -> list[str] | None:
+    """The endpoint's values for the agent's ones, each sent once."""
+    if not values:
+        return None
+    return list(dict.fromkeys(api_value for value in values for api_value in translation.get(value, (value,))))
+
+
 def build_incident_query(params: IncidentFilters, assignee_id: int | None) -> dict[str, Any]:
     """Translate the shared filters into the /incidents-for-mcp query.
 
@@ -446,7 +609,7 @@ def build_incident_query(params: IncidentFilters, assignee_id: int | None) -> di
     ):
         add_list(f"{name}__in", getattr(params, name))
     add_list("source__in", params.source_ids)
-    add_list("source_type__in", params.source_type)
+    add_list("source_type__in", _to_api(params.source_type, SOURCE_TYPE_TO_API))
     add_list("source_criticality__in", params.source_criticality)
     if params.occurrence_count_min is not None:
         query["occurrence_count"] = f">={params.occurrence_count_min}"
@@ -454,13 +617,15 @@ def build_incident_query(params: IncidentFilters, assignee_id: int | None) -> di
     if params.opened_for_days is not None:
         query["opened_for"] = f">={params.opened_for_days}"
     add_list("tags__in", params.tags)
-    for name in ("public_exposure", "integration", "issue_tracker"):
-        add_list(f"{name}__in", getattr(params, name))
+    add_list("public_exposure__in", params.public_exposure)
+    add_list("integration__in", _to_api(params.integration, INTEGRATION_TO_API))
+    add_list("issue_tracker__in", params.issue_tracker)
     for name in ("has_related_issues", "location", "feedback", "publicly_shared"):
         value = getattr(params, name)
         if value is not None:
             query[name] = str(value).lower()
-    for name in ("secret_manager_type", "secret_manager_instance", "nhi_env", "nhi_policy", "teams"):
+    add_list("secret_manager_type__in", _to_api(params.secret_manager_type, SECRET_MANAGER_TYPE_TO_API))
+    for name in ("secret_manager_instance", "nhi_env", "nhi_policy", "teams"):
         add_list(f"{name}__in", getattr(params, name))
     if params.similar_to is not None:
         query["similar_to"] = params.similar_to
