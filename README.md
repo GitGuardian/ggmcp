@@ -136,6 +136,20 @@ This keeps long-lived `subscriptions/listen` responses from blocking worker recy
 Clients can continue to discover and call tools normally; modern protocol discovery
 advertises change subscriptions as unavailable.
 
+## Agent skills
+
+The server bundles the [GitGuardian agent skill](https://github.com/GitGuardian/agent-skills)
+that works through its tools, `triage-incidents`, so a connected client gets it without
+a separate install. The skill is served over HTTP and stdio in two ways:
+
+- as MCP resources: `skill://triage-incidents/SKILL.md`, its reference files, and
+  `skill://triage-incidents/_manifest`, which lists them with their digests;
+- through the MCP Skills extension (`io.modelcontextprotocol/skills`): `skills/list`
+  and `skills/get`, for clients that speak the 2026-07-28 protocol revision.
+
+Every authenticated caller can read the skill, whatever the token's scopes. The tools
+it names are still hidden from a token that lacks their scopes.
+
 ## Pagination
 
 List tools accept `per_page` (1 to 100, default 20), `cursor` and `get_all`.
