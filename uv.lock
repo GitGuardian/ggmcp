@@ -481,7 +481,7 @@ dev = [
 
 [package.metadata]
 requires-dist = [
-    { name = "fastmcp", specifier = "~=4.1" },
+    { name = "fastmcp", specifier = "~=4.2" },
     { name = "gunicorn", specifier = "~=23.0" },
     { name = "httpx", specifier = "~=0.28" },
     { name = "mcp", specifier = "~=2.3" },

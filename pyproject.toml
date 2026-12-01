@@ -34,7 +34,7 @@ license = "MIT"
 readme = "README.md"
 requires-python = ">=3.11"
 dependencies = [
-    "fastmcp~=4.1",
+    "fastmcp~=4.2", # 4.2 brings fastmcp.skills.provider
     "mcp~=2.3", # MCP SDK v2, the major FastMCP 4 builds on
     "httpx~=0.28",
     "pydantic~=2.12",
