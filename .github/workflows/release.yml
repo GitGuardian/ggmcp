@@ -238,7 +238,7 @@ jobs:
     # No checkout: publishing by tag_name is a pure API call.
     steps:
       - name: Publish Release
-        uses: softprops/action-gh-release@v2
+        uses: softprops/action-gh-release@v3
         with:
           tag_name: ${{ github.ref_type == 'tag' && github.ref_name || needs.release-please.outputs.tag }}
           draft: false
