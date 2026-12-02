@@ -34,16 +34,14 @@ def block_real_network(socket_disabled) -> None:
 
 
 @pytest.fixture
-def remote_env(monkeypatch):
-    """Environment of the hosted multi-tenant deployment (OAuth proxy mode)."""
-    monkeypatch.setenv("MULTI_TENANCY_ENABLED", "true")
-    # The presence of MCP_PORT marks the server as HTTP-transport: it gates
-    # multi-tenant token extraction.
+def remote_env(monkeypatch, request):
+    """Hosted environment; tests can select an HTTP mode through request.param."""
+    monkeypatch.setenv("MCP_AUTH_MODE", getattr(request, "param", "oauth-proxy"))
     monkeypatch.setenv("MCP_PORT", "8000")
-    monkeypatch.setenv("MCP_OAUTH_PROXY_ENABLED", "true")
+    for name in ("MULTI_TENANCY_ENABLED", "MCP_OAUTH_PROXY_ENABLED", "ENABLE_LOCAL_OAUTH"):
+        monkeypatch.delenv(name, raising=False)
     monkeypatch.setenv("MCP_BASE_URL", MCP_BASE_URL)
     monkeypatch.setenv("GITGUARDIAN_URL", "https://dashboard.gitguardian.com")
-    monkeypatch.setenv("ENABLE_LOCAL_OAUTH", "false")
     monkeypatch.delenv("GITGUARDIAN_API_URL", raising=False)
     monkeypatch.delenv("GITGUARDIAN_PERSONAL_ACCESS_TOKEN", raising=False)
     monkeypatch.delenv("GITGUARDIAN_SCOPES", raising=False)
@@ -110,7 +108,7 @@ async def mcp_client(remote_app):
 async def raw_bearer_client(remote_env, monkeypatch, gg_api):
     """An httpx client against the HTTP server in raw-bearer mode: no OAuth proxy,
     each request carries its own PAT in the Authorization header."""
-    monkeypatch.delenv("MCP_OAUTH_PROXY_ENABLED", raising=False)
+    monkeypatch.setenv("MCP_AUTH_MODE", "header")
     app = build_http_app(build_server())
     async with _run_lifespan(app):
         transport = httpx.ASGITransport(app=app)

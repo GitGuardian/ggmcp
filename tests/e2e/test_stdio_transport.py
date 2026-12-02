@@ -95,7 +95,7 @@ async def test_installed_stdio_entrypoint_serves_gitguardian_tools(
 
     env = {
         "BROWSER": "/usr/bin/false",
-        "ENABLE_LOCAL_OAUTH": "false",
+        "MCP_AUTH_MODE": "env-pat",
         "GITGUARDIAN_PERSONAL_ACCESS_TOKEN": STDIO_PAT,
         "GITGUARDIAN_URL": f"http://127.0.0.1:{fake_gg_api.server_address[1]}",
         "HOME": str(isolated_home),

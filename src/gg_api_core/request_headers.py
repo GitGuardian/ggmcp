@@ -26,7 +26,7 @@ def _safe_user_agent_field(value: str) -> str:
 def build_request_headers(user_agent: str | None = None) -> dict[str, str]:
     """Read live SDK context even when the API client is a long-lived singleton."""
     if user_agent is None:
-        transport = "http" if get_settings().mcp_port else "stdio"
+        transport = get_settings().auth_mode.transport
         fields = [f"transport={transport}"]
         try:
             params = get_context().session.client_params

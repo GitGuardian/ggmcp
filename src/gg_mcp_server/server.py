@@ -43,21 +43,10 @@ def build_server() -> AbstractGitGuardianFastMCP:
 
 
 def require_per_request_tokens() -> None:
-    """Refuse to serve HTTP unless every request runs under the token it carries.
-
-    Without multi-tenancy, tool calls use one process-wide token (an env PAT
-    or a local OAuth login) whatever bearer the caller sends, so every HTTP
-    caller would act as the server's own identity.
-
-    Raises:
-        RuntimeError: MULTI_TENANCY_ENABLED is not true.
-    """
-    if not get_settings().is_multi_tenant:
-        raise RuntimeError(
-            "Refusing to serve MCP over HTTP without MULTI_TENANCY_ENABLED=true: tool calls would run "
-            "under one server-wide GitGuardian token instead of each caller's own token. Set "
-            "MULTI_TENANCY_ENABLED=true (with MCP_PORT) so every request uses the token it carries."
-        )
+    """Validate authentication and require a per-request HTTP mode."""
+    mode = get_settings().validate_auth_mode()
+    if mode.transport != "http":
+        raise ValueError("HTTP requires MCP_AUTH_MODE=oauth-proxy or MCP_AUTH_MODE=header with MCP_PORT.")
 
 
 def build_http_app(mcp: AbstractGitGuardianFastMCP) -> Starlette:
@@ -68,7 +57,7 @@ def build_http_app(mcp: AbstractGitGuardianFastMCP) -> Starlette:
     requests.
 
     Raises:
-        RuntimeError: multi-tenancy is off, see :func:`require_per_request_tokens`.
+        ValueError: authentication configuration is invalid or selects stdio.
     """
     require_per_request_tokens()
     return create_streamable_http_app(

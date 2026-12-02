@@ -9,6 +9,7 @@ from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from enum import Enum
 from typing import Any
+from urllib.parse import urlparse
 
 from fastmcp import FastMCP
 from fastmcp.exceptions import ValidationError
@@ -29,7 +30,7 @@ from gg_api_core.oauth_proxy_auth import (
     PassThroughTokenVerifier,
     create_oauth_proxy,
 )
-from gg_api_core.settings import get_settings
+from gg_api_core.settings import AuthMode, Settings, get_settings
 from gg_api_core.utils import get_client
 from gg_api_core.version import APP_VERSION
 
@@ -324,12 +325,11 @@ def get_mcp_server(*args: Any, **kwargs: Any) -> AbstractGitGuardianFastMCP:
     kwargs.setdefault("version", APP_VERSION or "unknown")
 
     settings = get_settings()
+    mode = settings.validate_auth_mode()
 
-    if settings.is_oauth_proxy_enabled:
-        logger.info(
-            "Starting GitGuardian MCP server in %s mode",
-            GitGuardianOAuthProxyMCP.authentication_mode.value,
-        )
+    _log_startup(settings, mode)
+
+    if mode is AuthMode.OAUTH_PROXY:
         oauth_proxy = create_oauth_proxy(
             base_url=settings.mcp_base_url,
             gg_url=settings.gitguardian_url,
@@ -338,22 +338,26 @@ def get_mcp_server(*args: Any, **kwargs: Any) -> AbstractGitGuardianFastMCP:
         )
         return GitGuardianOAuthProxyMCP(*args, auth=oauth_proxy, **kwargs)
 
-    if settings.is_oauth_enabled:
-        logger.info(
-            "Starting GitGuardian MCP server in %s mode",
-            GitGuardianLocalOAuthMCP.authentication_mode.value,
-        )
+    if mode is AuthMode.LOCAL_OAUTH:
         return GitGuardianLocalOAuthMCP(*args, **kwargs)
 
-    if personal_access_token := settings.gitguardian_personal_access_token:
-        logger.info(
-            "Starting GitGuardian MCP server in %s mode",
-            GitGuardianPATEnvMCP.authentication_mode.value,
+    if mode is AuthMode.ENV_PAT:
+        assert settings.gitguardian_personal_access_token is not None  # Required by validate_auth_mode().
+        return GitGuardianPATEnvMCP(
+            *args,
+            personal_access_token=settings.gitguardian_personal_access_token,
+            **kwargs,
         )
-        return GitGuardianPATEnvMCP(*args, personal_access_token=personal_access_token, **kwargs)
 
-    logger.info(
-        "Starting GitGuardian MCP server in %s mode",
-        GitGuardianAuthorizationHeaderMCP.authentication_mode.value,
-    )
     return GitGuardianAuthorizationHeaderMCP(*args, auth=PassThroughTokenVerifier(), **kwargs)
+
+
+def _log_startup(settings: Settings, mode: AuthMode) -> None:
+    """Log the resolved mode, GG host, and tenancy before constructing the server."""
+    host = urlparse(settings.gitguardian_url).hostname or "<unknown>"
+    logger.info(
+        "Resolved auth mode=%s, gg_url_host=%s, tenancy=%s",
+        mode.value,
+        host,
+        "multi-tenant" if mode.is_multi_tenant else "single-tenant",
+    )

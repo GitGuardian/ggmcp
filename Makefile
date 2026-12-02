@@ -7,7 +7,7 @@ SHELL := /bin/bash
 
 # Run all tests
 test:
-	ENABLE_LOCAL_OAUTH=false uv run pytest
+	uv run pytest
 
 # =============================================================================
 # Local dev commands (sources .env)
