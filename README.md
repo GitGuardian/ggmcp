@@ -18,7 +18,11 @@ The GitGuardian MCP server connects any MCP client to GitGuardian's secrets dete
   hours, or leave it at zero for the workspace's default sharing duration. Revoke the link
   with `revoke_public_incident_share_link` to end that access.
 - **Close the loop.** Resolve, ignore or reopen incidents, revoke exposed secrets,
-  and deploy honeytokens.
+  and deploy honeytokens. `resolve_internal_incident` and `ignore_internal_incident`
+  accept either `incident_id` or `incident_ids` (1–50 distinct IDs), with one shared,
+  user-provided revocation answer or ignore reason. Batches return an outcome per ID,
+  continue after individual failures, and stop on rate limiting with the remaining IDs
+  marked as skipped. Each incident still uses its own API request.
   
 ### Developers: fix incidents in the repository you work on
  

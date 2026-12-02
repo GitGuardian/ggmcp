@@ -37,7 +37,7 @@ INSTRUCTIONS_HEAD = 512
 # Identifiers the API defines as strings rather than numbers.
 OPAQUE_IDS = {"external_id": None, "ignorer_api_token_id": "uuid", "resolver_api_token_id": "uuid"}
 # Arguments that hold numeric IDs without ending in _id.
-ID_ARGUMENTS = {"source_ids", "teams", "secret_manager_instance", "similar_to"}
+ID_ARGUMENTS = {"incident_ids", "source_ids", "teams", "secret_manager_instance", "similar_to"}
 # The internal incident filters take assignee_id 0 to mean unassigned.
 ZERO_ALLOWED_IDS = {("list_internal_incidents", "assignee_id"), ("count_internal_incidents", "assignee_id")}
 
@@ -187,9 +187,15 @@ class TestOutputs:
         """
         GIVEN the full tool catalog
         WHEN each output schema is read
-        THEN it declares its fields
+        THEN every possible output shape declares its fields
         """
-        assert [name for name, tool in catalog.items() if not tool["outputSchema"].get("properties")] == []
+        for name, tool in catalog.items():
+            schema = tool["outputSchema"]
+            # A tool can return a single incident or a batch, each with named fields.
+            for shape in schema.get("anyOf", [schema]):
+                if "$ref" in shape:
+                    shape = schema["$defs"][shape["$ref"].rsplit("/", 1)[-1]]
+                assert shape.get("properties"), name
 
 
 class TestAnnotations:
