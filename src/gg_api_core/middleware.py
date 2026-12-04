@@ -25,7 +25,7 @@ from gg_api_core.log_context import (
 from gg_api_core.oauth_proxy_auth import mark_downstream_unauthorized
 from gg_api_core.request_headers import track_tool_call
 from gg_api_core.scopes import MissingScopesError
-from gg_api_core.sentry_integration import capture_tool_failure, is_expected_tool_failure, set_sentry_request_id
+from gg_api_core.sentry_integration import capture_tool_failure, set_sentry_request_id
 from gg_api_core.settings import get_settings
 from gg_api_core.urls import derive_public_api_url
 
@@ -306,7 +306,8 @@ class ToolCallLoggingMiddleware(Middleware):
                 # The one record of a failed call. An expected failure (a refusal the
                 # caller can act on) is a warning without a traceback; an unexpected one
                 # is an error and carries the traceback, logged nowhere else.
-                expected = is_expected_tool_failure(exc, method=_TOOL_CALL_METHOD)
+                failure = classify_failure(exc, method=_TOOL_CALL_METHOD)
+                expected = failure["failure_kind"] == "expected"
                 logger.log(
                     logging.WARNING if expected else logging.ERROR,
                     "tool_call_failed",
@@ -314,10 +315,9 @@ class ToolCallLoggingMiddleware(Middleware):
                     extra={
                         "tool": tool,
                         "status": "error",
-                        "failure_kind": "expected" if expected else "unexpected",
                         "error": str(exc),
                         "duration_ms": round((time.perf_counter() - start) * 1000),
-                        **classify_failure(exc, method=_TOOL_CALL_METHOD),
+                        **failure,
                         **downstream.as_log_fields(),
                     },
                 )

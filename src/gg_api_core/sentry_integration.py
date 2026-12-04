@@ -27,12 +27,8 @@ except ImportError:
     SPANSTATUS = None
     LoggingIntegration = None
 
-import httpx
-from fastmcp.exceptions import NotFoundError, ToolError
-from fastmcp.exceptions import ValidationError as ArgumentValidationError
-
+from .log_context import classify_failure
 from .sanitization import SENSITIVE_DATA_PLACEHOLDER, scrub_by_name, scrub_by_value, scrub_mapping
-from .scopes import MissingScopesError
 from .settings import SentrySettings
 from .version import APP_VERSION
 
@@ -48,8 +44,6 @@ _MCP_REQUEST_ARGUMENT_PREFIX = "mcp.request.argument."
 _MCP_TOOL_RESULT_IS_ERROR = "mcp.tool.result.is_error"
 # "expected" (a refusal the caller can act on) or "unexpected" (a defect to fix).
 _MCP_TOOL_FAILURE_KIND = "mcp.tool.failure_kind"
-# 4xx answers that say the API is overloaded or slow rather than that the request was wrong.
-_UPSTREAM_TROUBLE_STATUSES = frozenset({408, 429})
 _SENTRY_CUSTOM_DATA_KEYS = ("contexts", "extra")
 # Query strings carry tool arguments (users paste secrets into `search`) and OAuth
 # parameters, and request bodies carry the OAuth token form. Neither reaches Sentry:
@@ -245,48 +239,9 @@ def set_sentry_request_id(request_id: str) -> None:
         logger.debug("Failed to preserve request ID for Sentry: %s", exc)
 
 
-def _exception_chain(exception: BaseException) -> list[BaseException]:
-    """The exception followed by its causes, outermost first.
-
-    A context severed with ``raise ... from None`` is not a cause and ends the chain.
-    """
-    chain: list[BaseException] = []
-    current: BaseException | None = exception
-    while current is not None and all(current is not seen for seen in chain):
-        chain.append(current)
-        if current.__cause__ is not None:
-            current = current.__cause__
-        elif current.__suppress_context__:
-            current = None
-        else:
-            current = current.__context__
-    return chain
-
-
 def is_expected_tool_failure(exception: BaseException, *, method: str | None = None) -> bool:
-    """Whether a failed tool call is a refusal the caller can act on rather than a defect.
-
-    Tool lookup refusals require an explicit ``tools/call`` method.
-
-    Expected: invalid arguments, a ToolError a tool raises on purpose (one with
-    no underlying exception), a tool lookup refusal during tools/call, missing scopes, and a 4xx
-    answer from the API other than 408 and 429, the expired-token 401 included.
-    Everything else is unexpected: a bug in our code, a timeout, a 5xx after
-    retries, rate limiting, or a refused cross-origin redirect. Other ToolError
-    subclasses, such as a response the tool cannot parse, are unexpected too.
-    """
-    chain = _exception_chain(exception)
-    if any(isinstance(link, ArgumentValidationError) for link in chain):
-        return True
-    root = chain[-1]
-    # FastMCP shares this exception type across tools, resources and prompts.
-    # The request operation gives the lookup context independently of error wording.
-    if method == "tools/call" and isinstance(root, NotFoundError):
-        return True
-    if isinstance(root, httpx.HTTPStatusError):
-        status = root.response.status_code
-        return 400 <= status < 500 and status not in _UPSTREAM_TROUBLE_STATUSES
-    return type(root) is ToolError or isinstance(root, MissingScopesError)
+    """Compatibility wrapper; all classification rules live in classify_failure."""
+    return classify_failure(exception, method=method)["failure_kind"] == "expected"
 
 
 def capture_tool_failure(exception: BaseException) -> None:
@@ -307,11 +262,12 @@ def capture_tool_failure(exception: BaseException) -> None:
     if sentry_sdk is None or SPANSTATUS is None:
         return
     try:
-        expected = is_expected_tool_failure(exception, method="tools/call")
+        failure = classify_failure(exception, method="tools/call")
+        expected = failure["failure_kind"] == "expected"
         span = sentry_sdk.get_current_span()
         if span is not None:
             span.set_data(_MCP_TOOL_RESULT_IS_ERROR, True)
-            span.set_data(_MCP_TOOL_FAILURE_KIND, "expected" if expected else "unexpected")
+            span.set_data(_MCP_TOOL_FAILURE_KIND, failure["failure_kind"])
             span.set_status(SPANSTATUS.INTERNAL_ERROR)
         if not expected:
             sentry_sdk.capture_exception(exception)
