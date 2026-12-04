@@ -128,7 +128,8 @@ ID of unknown kind, call get_gitguardian_resource first.
 - Tools the token's scopes do not allow are hidden. If one is missing, the user needs a
   token with more scopes; get_my_identity shows the token's scopes and the user's role.
 - Scan code with scan_secrets before it is committed. To fix an incident, follow the steps
-  from get_remediation_workflow, and the triage-incidents skill when it is available.
+  from get_remediation_workflow and the triage-incidents skill, which this server serves
+  as the resource skill://triage-incidents/SKILL.md.
 """
 
 

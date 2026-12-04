@@ -16,6 +16,7 @@ from gg_api_core.mcp_server import AbstractGitGuardianFastMCP, get_mcp_server
 from gg_api_core.sentry_integration import init_sentry
 from gg_api_core.settings import get_settings
 from gg_mcp_server.add_health_check import add_health_check
+from gg_mcp_server.register_skills import register_skills
 from gg_mcp_server.register_tools import GITGUARDIAN_INSTRUCTIONS, register_tools
 
 # Persistent listen responses prevent request-limit worker recycling from draining.
@@ -28,7 +29,7 @@ logger = logging.getLogger(__name__)
 
 
 def build_server() -> AbstractGitGuardianFastMCP:
-    """Compose the GitGuardian MCP server: auth mode, tools, health check.
+    """Compose the GitGuardian MCP server: auth mode, tools, skills, health check.
 
     Pure composition, no process-level side effects (Sentry, logging), so
     tests can build fresh instances of the exact production server.
@@ -38,6 +39,7 @@ def build_server() -> AbstractGitGuardianFastMCP:
         instructions=GITGUARDIAN_INSTRUCTIONS,
     )
     register_tools(mcp)
+    register_skills(mcp)
     add_health_check(mcp)
     return mcp
 
