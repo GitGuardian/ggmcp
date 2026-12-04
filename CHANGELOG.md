@@ -1,5 +1,12 @@
 # Changelog
 
+## [1.0.0](https://github.com/GitGuardian/ggmcp/compare/v0.10.0...v1.0.0) (2026-12-04)
+
+
+### Bug Fixes
+
+* **deps:** restore Renovate without Merge Confidence credentials ([#266](https://github.com/GitGuardian/ggmcp/issues/266)) ([771ee60](https://github.com/GitGuardian/ggmcp/commit/771ee607edfb5ab9c10a92577a4e225e8b049aa2))
+
 ## [0.10.0](https://github.com/GitGuardian/ggmcp/compare/v0.9.0...v0.10.0) (2026-11-30)
 
 
