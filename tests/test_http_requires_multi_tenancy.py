@@ -16,6 +16,11 @@ SHARED_IDENTITY_ENV = {
     "GITGUARDIAN_URL": "https://dashboard.gitguardian.com",
 }
 
+# A deployment where every request carries its own token: no server-side PAT, no local OAuth.
+PER_REQUEST_ENV = {
+    key: value for key, value in SHARED_IDENTITY_ENV.items() if key != "GITGUARDIAN_PERSONAL_ACCESS_TOKEN"
+}
+
 
 class TestHttpRequiresMultiTenancy:
     @pytest.mark.parametrize("multi_tenancy", [None, "false", ""], ids=["unset", "false", "empty"])
@@ -34,12 +39,45 @@ class TestHttpRequiresMultiTenancy:
 
     def test_the_http_app_is_built_with_multi_tenancy(self):
         """
-        GIVEN an HTTP deployment with MULTI_TENANCY_ENABLED=true
+        GIVEN an HTTP deployment with MULTI_TENANCY_ENABLED=true and no server-side identity
         WHEN the production ASGI app is built
         THEN it is built
         """
-        with patch.dict(os.environ, {**SHARED_IDENTITY_ENV, "MULTI_TENANCY_ENABLED": "true"}, clear=True):
+        with patch.dict(os.environ, {**PER_REQUEST_ENV, "MULTI_TENANCY_ENABLED": "true"}, clear=True):
             assert build_http_app(build_server()) is not None
+
+    @pytest.mark.parametrize(
+        ("server_identity", "mode"),
+        [
+            ({"GITGUARDIAN_PERSONAL_ACCESS_TOKEN": "server-wide-pat"}, "PERSONAL_ACCESS_TOKEN_ENV_VAR"),
+            ({"ENABLE_LOCAL_OAUTH": "true"}, "LOCAL_OAUTH_FLOW"),
+        ],
+        ids=["env-pat", "local-oauth"],
+    )
+    def test_the_http_app_is_not_built_under_a_server_wide_identity(self, server_identity, mode):
+        """
+        GIVEN MULTI_TENANCY_ENABLED=true but a server-side identity the auth mode resolves to
+        WHEN the production ASGI app is built
+        THEN it refuses, naming the resolved mode
+        """
+        env = {**PER_REQUEST_ENV, "MULTI_TENANCY_ENABLED": "true", **server_identity}
+        with patch.dict(os.environ, env, clear=True):
+            with pytest.raises(RuntimeError, match=f"in {mode} mode"):
+                build_http_app(build_server())
+
+    def test_the_local_http_runner_refuses_a_server_wide_identity(self):
+        """
+        GIVEN MULTI_TENANCY_ENABLED=true and a server-side PAT
+        WHEN the server is started over HTTP with uvicorn
+        THEN it refuses before binding the port
+        """
+        env = {**SHARED_IDENTITY_ENV, "MULTI_TENANCY_ENABLED": "true"}
+        with patch.dict(os.environ, env, clear=True):
+            with patch("uvicorn.run") as uvicorn_run:
+                with pytest.raises(RuntimeError, match="in PERSONAL_ACCESS_TOKEN_ENV_VAR mode"):
+                    run.run_mcp_server()
+
+        uvicorn_run.assert_not_called()
 
     def test_the_local_http_runner_refuses_before_starting(self):
         """

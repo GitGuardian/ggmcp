@@ -8,7 +8,7 @@ This module provides different ways to run the MCP server:
 import logging
 
 from gg_api_core.settings import get_settings
-from gg_mcp_server.server import get_server, require_per_request_tokens
+from gg_mcp_server.server import get_server, require_per_request_authentication_mode, require_per_request_tokens
 
 logger = logging.getLogger(__name__)
 
@@ -33,6 +33,7 @@ def run_http_with_uvicorn():
     """
     require_per_request_tokens()
     mcp = get_server()
+    require_per_request_authentication_mode(mcp)
 
     settings = get_settings()
     mcp_port = int(settings.mcp_port or "8000")
