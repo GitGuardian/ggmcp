@@ -1,5 +1,6 @@
 """Simplified GitGuardian MCP Server with scope-based tool filtering."""
 
+import asyncio
 import hashlib
 import logging
 import time
@@ -16,7 +17,7 @@ from fastmcp.server.dependencies import get_access_token
 from fastmcp.tools import Tool
 from typing_extensions import override
 
-from gg_api_core.client import GitGuardianClient
+from gg_api_core.client import GitGuardianClient, TokenInfoUnavailableError, transient_failure_reason
 from gg_api_core.icons import get_gitguardian_icons
 from gg_api_core.middleware import (
     DownstreamUnauthorizedMiddleware,
@@ -40,6 +41,9 @@ logger = logging.getLogger(__name__)
 # can still list tools until its entry expires, but every tool call it makes is rejected.
 _TOKEN_INFO_TTL_SECONDS = 300.0
 _TOKEN_INFO_CACHE_MAX_ENTRIES = 512
+# A lookup the API throttled or failed is not repeated for this long, so a burst of
+# calls from a throttled token makes one lookup, not one each.
+_TOKEN_INFO_FAILURE_TTL_SECONDS = 10.0
 
 
 class AuthenticationMode(Enum):
@@ -266,15 +270,19 @@ class _BearerTokenMCP(AbstractGitGuardianFastMCP):
 
     Token info, scopes included, is cached per token for
     ``_TOKEN_INFO_TTL_SECONDS``, so a client that repeats ``tools/list`` does
-    not cost one ``/api_tokens/self`` call each time. Only successful lookups
-    are cached: a token the API rejects is checked again on the next request,
-    so it still triggers re-authentication.
+    not cost one ``/api_tokens/self`` call each time. Concurrent requests for
+    one token share a single lookup. A lookup the API throttled or failed
+    (429, 5xx, network) is remembered for ``_TOKEN_INFO_FAILURE_TTL_SECONDS``.
+    A token the API rejects is not remembered: it is checked again on the next
+    request, so it still triggers re-authentication.
     """
 
     def __init__(self, *args: Any, **kwargs: Any) -> None:
         super().__init__(*args, **kwargs)
-        # Keyed by a hash of the token; the token itself is never stored.
+        # All keyed by a hash of the token; the token itself is never stored.
         self._token_info_cache: OrderedDict[str, tuple[float, dict[str, Any]]] = OrderedDict()
+        self._token_info_lookups: dict[str, asyncio.Future[dict[str, Any]]] = {}
+        self._token_info_failures: OrderedDict[str, tuple[float, str]] = OrderedDict()
 
     @override
     def get_personal_access_token(self) -> str:
@@ -286,20 +294,50 @@ class _BearerTokenMCP(AbstractGitGuardianFastMCP):
     @override
     async def get_token_info(self) -> dict[str, Any]:
         key = hashlib.sha256(self.get_personal_access_token().encode()).hexdigest()
+        now = time.monotonic()
         cached = self._token_info_cache.get(key)
-        if cached is not None and cached[0] > time.monotonic():
+        if cached is not None and cached[0] > now:
             return cached[1]
+        failure = self._token_info_failures.get(key)
+        if failure is not None and failure[0] > now:
+            raise TokenInfoUnavailableError(failure[1])
 
-        token_info = await self._fetch_token_info_from_api()
-        self._token_info_cache.pop(key, None)
-        while len(self._token_info_cache) >= _TOKEN_INFO_CACHE_MAX_ENTRIES:
-            self._token_info_cache.popitem(last=False)
-        self._token_info_cache[key] = (time.monotonic() + _TOKEN_INFO_TTL_SECONDS, token_info)
+        lookup = self._token_info_lookups.get(key)
+        if lookup is None:
+            lookup = asyncio.ensure_future(self._look_up_token_info(key))
+            self._token_info_lookups[key] = lookup
+        try:
+            # Shielded: a request that is cancelled does not cancel the lookup others wait for.
+            return await asyncio.shield(lookup)
+        except Exception as exc:
+            if (reason := transient_failure_reason(exc)) is None:
+                raise
+            raise TokenInfoUnavailableError(reason) from exc
+
+    async def _look_up_token_info(self, key: str) -> dict[str, Any]:
+        try:
+            token_info = await self._fetch_token_info_from_api()
+        except Exception as exc:
+            if (reason := transient_failure_reason(exc)) is not None:
+                _remember(self._token_info_failures, key, (time.monotonic() + _TOKEN_INFO_FAILURE_TTL_SECONDS, reason))
+            raise
+        finally:
+            self._token_info_lookups.pop(key, None)
+        self._token_info_failures.pop(key, None)
+        _remember(self._token_info_cache, key, (time.monotonic() + _TOKEN_INFO_TTL_SECONDS, token_info))
         return token_info
 
     @override
     async def get_scopes(self) -> set[str]:
         return set((await self.get_token_info()).get("scopes", []))
+
+
+def _remember(cache: OrderedDict[str, Any], key: str, entry: Any) -> None:
+    """Store an entry, evicting the oldest ones beyond the cache's size limit."""
+    cache.pop(key, None)
+    while len(cache) >= _TOKEN_INFO_CACHE_MAX_ENTRIES:
+        cache.popitem(last=False)
+    cache[key] = entry
 
 
 class GitGuardianAuthorizationHeaderMCP(_BearerTokenMCP):

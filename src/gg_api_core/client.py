@@ -209,6 +209,23 @@ class DownstreamUnauthorizedError(Exception):
     """
 
 
+class TokenInfoUnavailableError(Exception):
+    """The token's info could not be read because the API was throttling it or unavailable."""
+
+
+def transient_failure_reason(exc: BaseException) -> str | None:
+    """Why a request failed when the failure should pass by itself, or None when it will not."""
+    if isinstance(exc, httpx.HTTPStatusError):
+        if exc.response.status_code == 429:
+            return "the GitGuardian API is rate limiting this token"
+        if exc.response.status_code >= 500:
+            return f"the GitGuardian API is unavailable ({exc.response.status_code})"
+        return None
+    if isinstance(exc, httpx.TransportError):
+        return "the GitGuardian API could not be reached"
+    return None
+
+
 def caused_by_downstream_401(exc: BaseException | None) -> bool:
     """Whether a downstream 401 is anywhere in the exception chain.
 

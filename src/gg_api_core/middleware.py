@@ -15,7 +15,7 @@ from fastmcp.server.middleware import CallNext, Middleware, MiddlewareContext
 from fastmcp.tools import Tool, ToolResult
 from typing_extensions import override
 
-from gg_api_core.client import DownstreamUnauthorizedError, caused_by_downstream_401
+from gg_api_core.client import DownstreamUnauthorizedError, TokenInfoUnavailableError, caused_by_downstream_401
 from gg_api_core.log_context import (
     classify_failure,
     derive_client_identity,
@@ -257,6 +257,10 @@ class ScopeFilteringMiddleware(Middleware):
                     f"Tool '{tool_name}' was not run: the GitGuardian API rejected this token as expired, "
                     "revoked, or invalid. Authenticate again."
                 ) from exc
+            except TokenInfoUnavailableError as exc:
+                # The API's state, not a defect: an expected refusal, logged but not sent
+                # to Sentry. The api_request log line keeps the API's status.
+                raise ToolError(f"Tool '{tool_name}' was not run: {exc}. Retry in a few seconds.") from None
             except Exception as exc:
                 raise ToolError(f"Tool '{tool_name}' was not run: this token's scopes could not be checked.") from exc
             missing = sorted(self._missing_scopes(tool_name, scopes))

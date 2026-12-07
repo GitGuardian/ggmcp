@@ -358,6 +358,54 @@ class TestPerRequestScopeCost:
         assert len(scope_fetches) == 1
 
 
+class TestTokenLookupUnderLoad:
+    async def test_concurrent_requests_for_one_token_share_one_lookup(self, mcp_client, gg_api):
+        """
+        GIVEN a token whose info is not cached yet, and a slow API
+        WHEN several requests from that token arrive at once
+        THEN the API is asked for the token's info once, and every request gets the answer
+        """
+
+        async def slow_token_response(_request: httpx.Request) -> httpx.Response:
+            await asyncio.sleep(0.2)
+            return httpx.Response(HTTPStatus.OK, json=token_info(EXPECTED_SCOPES))
+
+        token_route = gg_api.get("/api_tokens/self").mock(side_effect=slow_token_response)
+
+        catalogs = await asyncio.wait_for(
+            asyncio.gather(*(list_tool_names(mcp_client, request_id=i) for i in range(5))), timeout=2
+        )
+
+        assert all(catalog == EXPECTED_FULL_TOOL_CATALOG for catalog in catalogs)
+        assert token_route.call_count == 1
+
+    async def test_a_throttled_lookup_refuses_calls_with_the_reason_without_asking_again(
+        self, mcp_client, gg_api, monkeypatch
+    ):
+        """
+        GIVEN the API rate limits a token's lookup of its own info
+        WHEN the token calls a tool twice
+        THEN both calls are refused saying the token is rate limited, as expected failures with
+        no Sentry event, the tool never reaches the API, and the lookup is made once
+        """
+        sentry_reports: list[BaseException] = []
+        monkeypatch.setattr("gg_api_core.sentry_integration.sentry_sdk.capture_exception", sentry_reports.append)
+        token_route = gg_api.get("/api_tokens/self").respond(
+            HTTPStatus.TOO_MANY_REQUESTS,
+            headers={"Retry-After": "60"},
+            json={"detail": "Request was throttled. Expected available in 60 seconds."},
+        )
+        incident_route = gg_api.get("/incidents/secrets/77").respond(200, json={"id": 77})
+
+        for request_id in (1, 2):
+            result = await call_tool(mcp_client, "get_internal_incident", {"incident_id": 77}, request_id=request_id)
+            assert "the GitGuardian API is rate limiting this token" in tool_error_text(result)
+
+        assert token_route.call_count == 1
+        assert not incident_route.called
+        assert sentry_reports == []
+
+
 class TestScopeEnforcementOnCall:
     async def test_a_scope_hidden_tool_is_refused_before_reaching_the_api(self, mcp_client, gg_api, mock_token_scopes):
         """
