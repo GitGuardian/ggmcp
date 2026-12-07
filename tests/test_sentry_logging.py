@@ -244,7 +244,6 @@ class TestSentryCaptureOwnership:
         assert "mcp.tool.result.is_error" not in span["data"]
         assert span.get("status") in (None, "ok")
 
-    @pytest.mark.xfail(strict=True, reason="SI-5139: a root MCP span's arguments reach the trace context")
     @pytest.mark.parametrize(
         ("traces_sample_rate", "expected_transactions"), [("1.0", 2), ("0", 0)], ids=["sampled", "tracing-off"]
     )

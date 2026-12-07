@@ -110,6 +110,27 @@ def _scrub_free_form_fields(event: Event) -> None:
                 breadcrumb["data"] = scrub_mapping(data)
 
 
+def _drop_mcp_arguments(data: Any) -> None:
+    """Remove the tool arguments MCPIntegration records as span data, in place."""
+    if isinstance(data, dict):
+        for key in tuple(data):
+            if str(key).startswith(_MCP_REQUEST_ARGUMENT_PREFIX):
+                del data[key]
+
+
+def _drop_trace_context_arguments(event: Event) -> None:
+    """Remove tool arguments from the span data the trace context carries.
+
+    With nothing around a tool call, as over stdio, the MCP span is the root, and the
+    SDK copies its data into the trace context of the transaction and of every error
+    raised inside it.
+    """
+    contexts = event.get("contexts")
+    trace = contexts.get("trace") if isinstance(contexts, dict) else None
+    if isinstance(trace, dict):
+        _drop_mcp_arguments(trace.get("data"))
+
+
 def _request_id_from_trace(event: Event) -> str | None:
     contexts = event.get("contexts")
     if not isinstance(contexts, dict):
@@ -143,6 +164,7 @@ def _clean_event(event: Event) -> Event:
     event = _scrub_sentry_payload(event)
     _scrub_free_form_fields(event)
     _drop_request_query(event)
+    _drop_trace_context_arguments(event)
     _normalize_mcp_transaction(event)
     return event
 
@@ -164,7 +186,8 @@ def _before_send_transaction(event: Event, _hint: dict[str, Any]) -> Event:
     to Sentry the moment the sentry-init ordering fix reaches a release.
 
     Scrubbing arbitrary document content by regex is unreliable, so scrub by
-    drop: every mcp.request.argument.* key is removed from span data.
+    drop: every mcp.request.argument.* key is removed from span data and from
+    the trace context.
     """
     event = _clean_event(event)
     spans = event.get("spans")
@@ -175,9 +198,7 @@ def _before_send_transaction(event: Event, _hint: dict[str, Any]) -> Event:
         if not isinstance(span, dict) or not isinstance(data := span.get("data"), dict):
             continue
         _drop_query_data(data)
-        for key in tuple(data):
-            if str(key).startswith(_MCP_REQUEST_ARGUMENT_PREFIX):
-                del data[key]
+        _drop_mcp_arguments(data)
 
     return event
 
