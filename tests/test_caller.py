@@ -6,12 +6,15 @@ import traceback
 
 import httpx
 import pytest
+from fastmcp.exceptions import ToolError
 
 from gg_api_core import caller as caller_module
-from gg_api_core.caller import Caller, CallerCache, require_caller
+from gg_api_core.caller import Caller, CallerCache, bind_caller, require_caller
+from gg_api_core.caller_boundary import tool_token_info
 from gg_api_core.caller_failure import CallerFailure, CallerLookupError
 from gg_api_core.client import DownstreamUnauthorizedError
 from gg_api_core.downstream_errors import DownstreamStatus, downstream_status
+from gg_api_core.mcp_server import get_mcp_server
 
 TOKEN_INFO = {"id": "tok-uuid", "scopes": ["scan", "incidents:read"], "member_id": 480870, "workspace_id": 8}
 
@@ -180,8 +183,8 @@ class TestCallerCache:
         """
         GIVEN a lookup that fails inside the server, with neither an API status nor a network error
         WHEN the token is resolved, then resolved again during the backoff
-        THEN the first lookup logs and reports the original error with its traceback, the replay reports nothing,
-             and every refusal it causes says the defect is already reported
+        THEN the first lookup logs and reports the original error with its traceback, the replay
+             reports nothing, and the refusal it causes carries none of the original error
         """
         reported: list[BaseException] = []
         monkeypatch.setattr(caller_module, "capture_unexpected_error", reported.append)
@@ -196,7 +199,7 @@ class TestCallerCache:
         first = await cache.resolve("tok", lookup)
         second = await cache.resolve("tok", lookup)
 
-        assert first == second == CallerFailure("RuntimeError", reported=True)
+        assert first == second == CallerFailure("RuntimeError")
         (record,) = [r for r in caplog.records if r.getMessage() == "caller_lookup_failed"]
         assert record.levelno == logging.ERROR
         assert "_lookup_bug_origin" in "".join(traceback.format_exception(*record.exc_info))
@@ -205,18 +208,48 @@ class TestCallerCache:
             require_caller(second)
         assert "origin detail" not in str(replayed.value)
         assert replayed.value.__cause__ is None
-        assert replayed.value.reported
 
     @pytest.mark.parametrize(
-        "failure", [_status_error(500), _status_error(403), _status_error(401), httpx.ConnectError("refused")]
+        ("failure", "upstream_status"),
+        [
+            pytest.param(_status_error(429), 429, id="rate-limited"),
+            pytest.param(_status_error(503), 503, id="api-503"),
+            pytest.param(httpx.ReadTimeout("timeout"), None, id="timeout"),
+            pytest.param(httpx.ConnectError("refused"), None, id="network"),
+            pytest.param(RuntimeError("bug"), None, id="defect"),
+        ],
     )
-    async def test_an_api_answer_or_network_failure_is_not_reported_as_a_defect(
-        self, cache, caplog, monkeypatch, failure
+    async def test_a_failure_no_caller_can_act_on_is_reported_once_by_its_lookup(
+        self, cache, clock, caplog, monkeypatch, failure, upstream_status
     ):
         """
-        GIVEN a lookup the API answers with an error status, or that cannot reach the API
+        GIVEN a token whose cached value expired, and a lookup that now fails in a way no caller can act on
+        WHEN it is resolved, then resolved again during the backoff
+        THEN the failed lookup is reported once, with its traceback, whether or not the last good value
+             is served instead, and the replay reports nothing
+        """
+        reported: list[BaseException] = []
+        monkeypatch.setattr(caller_module, "capture_unexpected_error", reported.append)
+        caplog.set_level(logging.INFO, logger="gg_api_core.caller")
+        lookup = FakeLookup(TOKEN_INFO, failure)
+        await cache.resolve("tok", lookup)
+        clock.now += caller_module.FRESH_SECONDS
+
+        await cache.resolve("tok", lookup)
+        await cache.resolve("tok", lookup)
+
+        assert reported == [failure]
+        (record,) = [r for r in caplog.records if r.getMessage() == "caller_lookup_failed"]
+        assert record.exc_info[1] is failure
+        assert getattr(record, "upstream_status", None) == upstream_status
+        assert lookup.calls == 2
+
+    @pytest.mark.parametrize("failure", [_status_error(401), _status_error(403)], ids=["rejected", "forbidden"])
+    async def test_a_failure_the_caller_can_act_on_is_not_reported(self, cache, caplog, monkeypatch, failure):
+        """
+        GIVEN a lookup the API refuses for a reason the caller can act on
         WHEN the token is resolved
-        THEN no defect is reported, and the upstream response appears nowhere
+        THEN nothing is reported, and the upstream response appears nowhere: each refusal logs the failure
         """
         reported: list[BaseException] = []
         monkeypatch.setattr(caller_module, "capture_unexpected_error", reported.append)
@@ -225,9 +258,47 @@ class TestCallerCache:
         result = await cache.resolve("tok", FakeLookup(failure))
 
         assert reported == []
-        assert isinstance(result, CallerFailure) and not result.reported
+        assert isinstance(result, CallerFailure) and result.client_fault
         assert not [r for r in caplog.records if r.getMessage() == "caller_lookup_failed"]
         assert "details from upstream" not in caplog.text
+
+    async def test_each_generation_of_the_process_token_is_a_new_caller(self, cache):
+        """
+        GIVEN local OAuth, whose client replaced its token after the first lookup
+        WHEN the process token is resolved for the old generation, then twice for the new one
+        THEN the new generation is looked up on its first resolve and served from the cache after
+        """
+        old, new = {"scopes": ["scan"]}, {"scopes": ["scan", "incidents:read"]}
+
+        first = await cache.resolve(None, FakeLookup(old), generation=0)
+        replaced = await cache.resolve(None, FakeLookup(new), generation=1)
+        again = await cache.resolve(None, FakeLookup(old), generation=1)
+
+        assert first == Caller(old, "miss")
+        assert replaced == Caller(new, "miss")
+        assert again == Caller(new, "hit")
+
+    async def test_a_lookup_for_an_earlier_generation_cannot_replace_the_current_caller(self, cache):
+        """
+        GIVEN a lookup of the process token still running when the client replaces the token
+        WHEN the new generation is resolved, and the earlier lookup then finishes with the old token's info
+        THEN the new generation does not wait for the earlier lookup, and keeps its own value
+        """
+        old, new = {"scopes": ["scan"]}, {"scopes": ["scan", "incidents:read"]}
+        release = asyncio.Event()
+
+        async def slow_old_lookup() -> dict:
+            await release.wait()
+            return old
+
+        earlier = asyncio.create_task(cache.resolve(None, slow_old_lookup, generation=0))
+        await asyncio.sleep(0)
+        replaced = await cache.resolve(None, FakeLookup(new), generation=1)
+        release.set()
+
+        assert await earlier == Caller(old, "miss")
+        assert replaced == Caller(new, "miss")
+        assert await cache.resolve(None, FakeLookup(old), generation=1) == Caller(new, "hit")
 
     async def test_concurrent_resolves_share_one_refresh(self, cache):
         started = asyncio.Event()
@@ -325,3 +396,52 @@ class TestCallerCache:
             await cache.resolve(token, lookup)
 
         assert lookup.calls == 4
+
+
+class TestToolTokenInfo:
+    async def test_a_tool_reads_the_caller_of_its_message_without_a_lookup(self):
+        lookup = FakeLookup(RuntimeError("a bound caller needs no lookup"))
+
+        with bind_caller(Caller(TOKEN_INFO, "hit")):
+            assert await tool_token_info(lookup) == TOKEN_INFO
+        assert lookup.calls == 0
+
+    async def test_a_tool_refused_by_its_message_caller_does_not_look_the_token_up(self):
+        """
+        GIVEN a message whose caller lookup failed
+        WHEN a tool reads the token info
+        THEN it fails with the lookup's failure, and nothing is looked up or signed in again
+        """
+        lookup = FakeLookup(TOKEN_INFO)
+
+        with bind_caller(CallerFailure("RuntimeError")), pytest.raises(ToolError) as refused:
+            await tool_token_info(lookup)
+
+        assert str(refused.value) == "The caller lookup failed (RuntimeError)."
+        assert isinstance(refused.value.__cause__, CallerLookupError)
+        assert lookup.calls == 0
+
+    async def test_outside_a_message_a_tool_looks_the_token_up(self):
+        lookup = FakeLookup(TOKEN_INFO)
+
+        assert await tool_token_info(lookup) == TOKEN_INFO
+        assert lookup.calls == 1
+
+    async def test_the_server_reads_token_info_through_its_cache_outside_a_message(self):
+        """
+        GIVEN a server used outside an MCP message
+        WHEN its token info is read twice, then after its lookup fails
+        THEN the first two reads share one lookup, and the failure is the tool failure a tool would raise
+        """
+        server = get_mcp_server("token info outside a message")
+        server.get_personal_access_token = lambda: "tok-standalone"
+        lookup = FakeLookup(TOKEN_INFO)
+        server._fetch_token_info_from_api = lookup
+
+        assert await server.get_token_info() == await server.get_token_info() == TOKEN_INFO
+        assert lookup.calls == 1
+
+        server.get_personal_access_token = lambda: "tok-failing"
+        server._fetch_token_info_from_api = FakeLookup(_status_error(401))
+        with pytest.raises(ToolError, match="Authenticate again"):
+            await server.get_token_info()

@@ -13,13 +13,16 @@ class CallerFailure:
     error_class: str
     status: DownstreamStatus | None = None
     transient: bool = False
-    # A defect already reported once, with its traceback, by the lookup that hit it.
-    reported: bool = False
 
     @property
     def rejected(self) -> bool:
         """Whether the API rejected the token."""
         return self.status is not None and self.status.code == 401
+
+    @property
+    def client_fault(self) -> bool:
+        """Whether the caller can act on the failure, such as a rejected token."""
+        return self.status is not None and self.status.is_client_fault
 
     @property
     def cache_outcome(self) -> Literal["rejected", "error"]:
@@ -38,4 +41,3 @@ class CallerLookupError(DownstreamError):
         else:
             message = f"The caller lookup failed ({failure.error_class})."
         super().__init__(message, failure.status)
-        self.reported = failure.reported

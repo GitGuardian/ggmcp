@@ -137,7 +137,12 @@ def _normalize_mcp_transaction(event: Event) -> None:
         event["transaction_info"] = dict(event.get("transaction_info", {}), source="route")
 
 
-def _before_send_event(event: Event, hint: Hint) -> Event:
+def _before_send_event(event: Event, hint: Hint) -> Event | None:
+    exc_info = hint.get("exc_info")
+    if exc_info and replays_caller_lookup(exc_info[1]):
+        # MCPIntegration captures what a tools/call handler raises, such as the protocol
+        # error for a call the SDK could not parse. The lookup reported the failure.
+        return None
     event = _scrub_sentry_payload(event)
     _scrub_free_form_fields(event)
     _drop_request_query(event)
@@ -287,9 +292,9 @@ def is_expected_tool_failure(exception: BaseException, *, method: str | None = N
     return type(root) is ToolError or isinstance(root, MissingScopesError)
 
 
-def is_reported_defect(exception: BaseException) -> bool:
-    """Whether the failure replays a caller lookup defect that was already reported to Sentry."""
-    return any(isinstance(error, CallerLookupError) and error.reported for error in _exception_chain(exception))
+def replays_caller_lookup(exception: BaseException) -> bool:
+    """Whether the failure replays a caller lookup failure, which the failed lookup reported if it needed to."""
+    return any(isinstance(error, CallerLookupError) for error in _exception_chain(exception))
 
 
 def capture_unexpected_error(exception: BaseException) -> None:
@@ -317,8 +322,8 @@ def capture_tool_failure(exception: BaseException) -> None:
     a raised exception, so span failure rates count every failure. Only an
     unexpected failure becomes a Sentry error event: an expected one is the
     API or the server correctly refusing a request, and reporting those would
-    bury the defects. A failure that replays a caller lookup defect is not
-    reported again: the lookup that hit it sent the event, with the traceback
+    bury the defects. A failure that replays a caller lookup failure is not
+    reported again: the lookup that failed sent the event, with the traceback
     the replay no longer has. An exception that does escape to MCPIntegration is the
     same object, which Sentry's default deduplication drops, so a failure is
     reported once.
@@ -332,7 +337,7 @@ def capture_tool_failure(exception: BaseException) -> None:
             span.set_data(_MCP_TOOL_RESULT_IS_ERROR, True)
             span.set_data(_MCP_TOOL_FAILURE_KIND, "expected" if expected else "unexpected")
             span.set_status(SPANSTATUS.INTERNAL_ERROR)
-        if not expected and not is_reported_defect(exception):
+        if not expected and not replays_caller_lookup(exception):
             sentry_sdk.capture_exception(exception)
     except Exception as exc:
         logger.debug("Failed to report tool failure to Sentry: %s", exc)

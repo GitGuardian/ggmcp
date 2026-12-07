@@ -8,7 +8,7 @@ from collections import OrderedDict
 from collections.abc import Awaitable, Callable, Generator
 from contextlib import contextmanager
 from contextvars import ContextVar
-from dataclasses import dataclass, replace
+from dataclasses import dataclass
 from typing import Any, Literal
 
 import httpx
@@ -27,7 +27,7 @@ MAX_ENTRIES = 512
 # No answer from the API: the request may succeed when repeated.
 _TRANSIENT_TRANSPORT_ERRORS = (httpx.TimeoutException, httpx.NetworkError, httpx.RemoteProtocolError)
 
-# Local OAuth holds its token inside the client.
+# Local OAuth holds its token inside the client, which replaces it when the API rejects it.
 _PROCESS_KEY = "__process__"
 
 TokenLookup = Callable[[], Awaitable[dict[str, Any]]]
@@ -72,12 +72,6 @@ def require_caller(result: CallerResult) -> Caller:
     return result
 
 
-async def request_token_info(fetch: TokenLookup) -> dict[str, Any]:
-    """Read the message's token info; look it up directly when used outside MCP."""
-    caller = current_caller()
-    return require_caller(caller).token_info if caller is not None else await fetch()
-
-
 @dataclass(frozen=True)
 class _Value:
     token_info: dict[str, Any]
@@ -112,7 +106,8 @@ class CallerCache:
 
     A 401 or other non-transient failure discards the old value. A 429, 5xx,
     timeout, or network error can serve a recent value during backoff. Failures
-    carry safe metadata.
+    carry safe metadata. The lookup attempt that fails reports the failure, when
+    it needs reporting, and the requests refused from the cached failure do not.
     """
 
     def __init__(self, clock: Callable[[], float] = time.monotonic) -> None:
@@ -120,9 +115,16 @@ class CallerCache:
         self._entries: OrderedDict[str, _Value | _Backoff] = OrderedDict()
         self._pending: dict[str, asyncio.Future[_Value | _Backoff | None]] = {}
 
-    async def resolve(self, token: str | None, fetch: TokenLookup) -> CallerResult:
-        """Return token info or a failure; None as a token identifies local OAuth."""
-        key = _PROCESS_KEY if token is None else hashlib.sha256(token.encode()).hexdigest()
+    async def resolve(self, token: str | None, fetch: TokenLookup, *, generation: int = 0) -> CallerResult:
+        """Return token info or a failure.
+
+        None as a token identifies local OAuth, whose client holds the token. Its
+        generation counts the times the client replaced it: each replacement is
+        a new caller, looked up on its first message. A lookup still running for
+        an earlier generation stores its result under that generation, where no
+        later message reads it.
+        """
+        key = f"{_PROCESS_KEY}:{generation}" if token is None else hashlib.sha256(token.encode()).hexdigest()
         while (pending := self._pending.get(key)) is not None:
             # A refresh is in flight: wait for the entry it stores, then read it
             # at this request's time, like any other read. A cancelled waiter
@@ -160,9 +162,8 @@ class CallerCache:
         except Exception as exc:
             now = self._clock()
             failure = _lookup_failure(exc)
-            if failure.status is None and not failure.transient:
-                _report_defect(exc, failure)
-                failure = replace(failure, reported=True)
+            if not failure.client_fault:
+                report_lookup_failure(exc, failure)
             backoff = _Backoff(failure, now + RETRY_AFTER_FAILURE_SECONDS, previous if failure.transient else None)
             self._store(key, backoff)
             return backoff
@@ -187,14 +188,17 @@ def _lookup_failure(exc: Exception) -> CallerFailure:
     return CallerFailure(type(exc).__name__, status, transient=transient)
 
 
-def _report_defect(exc: Exception, failure: CallerFailure) -> None:
-    """Report where a lookup failed when neither an API status nor the network explains it.
+def report_lookup_failure(exc: BaseException, failure: CallerFailure) -> None:
+    """Report a lookup failure the caller cannot act on, once, from the attempt that hit it.
 
-    The cache keeps only safe metadata, so this is the one place the original
-    traceback exists. This lookup attempt owns the defect's one Sentry event:
-    the refusals replayed from the cached failure are logged and fail their
-    spans, without a traceback or another event. An API status is already
-    logged with each refusal, and its response is never repeated here.
+    A defect, a 429, a 5xx, a timeout or a network error: the failures Sentry
+    counts as unexpected in a tool. The cache keeps only safe metadata, so this
+    is the one place the original traceback exists, and this attempt owns the
+    failure's one traceback and Sentry event, even when a recent value is served
+    instead. Every request refused from the cached failure logs it and fails its
+    span, without either. A failure the caller can act on, such as a rejected
+    token, is only logged by each refusal.
     """
-    logger.error("caller_lookup_failed", exc_info=exc, extra={"error_class": failure.error_class})
+    status = {"upstream_status": failure.status.code} if failure.status is not None else {}
+    logger.error("caller_lookup_failed", exc_info=exc, extra={"error_class": failure.error_class, **status})
     capture_unexpected_error(exc)

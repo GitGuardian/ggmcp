@@ -34,8 +34,7 @@ class GetMyIdentityResult(BaseModel):
 
 async def get_my_identity() -> GetMyIdentityResult:
     """Describe the caller: the workspace member the token belongs to, and the token's scopes and expiry."""
-    client = await get_client()
-    token_info = await tool_token_info(client.get_current_token_info)
+    token_info = await tool_token_info()
 
     token = {field: token_info.get(field) for field in _TOKEN_FIELDS}
     workspace_id = token_info.get("workspace_id")
@@ -48,6 +47,7 @@ async def get_my_identity() -> GetMyIdentityResult:
         )
         return result
 
+    client = await get_client()
     try:
         member = await client.get_member(member_id)
     except httpx.HTTPStatusError as e:

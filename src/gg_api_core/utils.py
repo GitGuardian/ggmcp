@@ -79,6 +79,15 @@ async def get_client(personal_access_token: str | None = None, user_agent: str |
     return _client_singleton
 
 
+def single_tenant_credential_generation() -> int:
+    """The generation of the single-tenant client's token, for telling its callers apart.
+
+    Before the first sign-in there is no client; the first token keeps that
+    generation, 0, so the lookup that signs in describes the first token.
+    """
+    return _client_singleton.credential_generation if _client_singleton is not None else 0
+
+
 def _get_token_from_request_headers() -> str:
     """Extract personal access token from HTTP request headers.
 

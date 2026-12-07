@@ -464,9 +464,15 @@ class GitGuardianClient:
 
         self._init_urls(gitguardian_url)
         self._oauth_token = personal_access_token
+        self._credential_generation = 0
         self._allow_token_refresh = allow_token_refresh
         self._user_agent = user_agent
         self._token_info: Any | None = None
+
+    @property
+    def credential_generation(self) -> int:
+        """How many times the client has replaced or cleared its token since it was created."""
+        return self._credential_generation
 
     def _base_headers(self, *, privacy_mode: bool = True) -> dict[str, str]:
         """Build request-local headers, keeping privacy enabled by default."""
@@ -542,6 +548,7 @@ class GitGuardianClient:
 
         # Clear in-memory token
         self._oauth_token = None
+        self._credential_generation += 1
         self._token_info = None
 
         # Clear token from file storage
@@ -590,6 +597,7 @@ class GitGuardianClient:
                 public_api_url=self.public_api_url,
             )
             self._oauth_token = new_token
+            self._credential_generation += 1
             self._token_info = None
             logger.info("Token refreshed successfully")
             return True

@@ -31,7 +31,7 @@ from gg_api_core.scopes import MissingScopesError
 from gg_api_core.sentry_integration import (
     capture_tool_failure,
     is_expected_tool_failure,
-    is_reported_defect,
+    replays_caller_lookup,
     set_sentry_request_id,
 )
 from gg_api_core.settings import get_settings
@@ -362,8 +362,8 @@ class ToolCallLoggingMiddleware(Middleware):
                 logger.log(
                     logging.WARNING if expected else logging.ERROR,
                     "tool_call_failed",
-                    # A replayed lookup defect was logged with its traceback once, where it happened.
-                    exc_info=not expected and not is_reported_defect(exc),
+                    # The lookup that failed logged its traceback once, where it happened.
+                    exc_info=not expected and not replays_caller_lookup(exc),
                     extra={
                         "tool": tool,
                         "status": "error",

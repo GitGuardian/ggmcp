@@ -248,7 +248,9 @@ class TestSingleTenantSelfHealing:
         """
         GIVEN a stored sign-in token the API rejects, and a new sign-in that yields another token
         WHEN a stdio client connects and lists tools
-        THEN the startup lookup retries with the new token, and the client connects with every tool
+        THEN the startup lookup retries with the new token, and the client connects with every tool.
+             The startup lookup began with the stored token, so its answer is not trusted for the new
+             one: the first message looks the new token up again.
         """
         monkeypatch.delenv("GITGUARDIAN_PERSONAL_ACCESS_TOKEN")
         monkeypatch.setenv("ENABLE_LOCAL_OAUTH", "true")
@@ -272,8 +274,94 @@ class TestSingleTenantSelfHealing:
         async with Client(build_server()) as client:
             tools = await client.list_tools()
 
-        assert seen_authorization == ["Token stored-token", "Token new-token"]
+        assert seen_authorization == ["Token stored-token", "Token new-token", "Token new-token"]
         assert {tool.name for tool in tools} == EXPECTED_FULL_TOOL_CATALOG
+
+    async def test_a_token_replaced_during_a_tool_call_is_the_caller_of_the_next_message(
+        self,
+        stdio_env: None,
+        gg_api: Any,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """
+        GIVEN a stdio session signed in with a token that can only read incidents
+        WHEN the API rejects it during a tool call, and the client signs in again with a token that has every scope
+        THEN that call completes with the new token and the caller it was admitted with, and the next
+             messages are resolved for the new token: every tool is listed and get_my_identity shows its scopes
+        """
+        monkeypatch.delenv("GITGUARDIAN_PERSONAL_ACCESS_TOKEN")
+        monkeypatch.setenv("ENABLE_LOCAL_OAUTH", "true")
+        sign_ins = iter(["old-token", "new-token"])
+
+        async def sign_in(*_args: Any, **_kwargs: Any) -> str:
+            return next(sign_ins)
+
+        monkeypatch.setattr(utils, "acquire_single_tenant_token", sign_in)
+        monkeypatch.setattr(client_module, "acquire_single_tenant_token", sign_in)
+        scopes_by_token = {"Token old-token": ["incidents:read"], "Token new-token": None}
+        token_route = gg_api.get("/api_tokens/self").mock(
+            side_effect=lambda request: httpx.Response(
+                200, json=token_info(scopes_by_token[request.headers["Authorization"]], member_id=None)
+            )
+        )
+
+        def reject_the_old_token(request: httpx.Request) -> httpx.Response:
+            if request.headers["Authorization"] == "Token old-token":
+                return httpx.Response(401, json={"detail": "Invalid API key."})
+            return httpx.Response(200, json=INCIDENT)
+
+        incident_route = gg_api.get("/incidents/secrets/77").mock(side_effect=reject_the_old_token)
+
+        async with Client(build_server()) as client:
+            old_tools = {tool.name for tool in await client.list_tools()}
+            result = await client.call_tool("get_internal_incident", {"incident_id": 77})
+            lookups_during_the_call = token_route.call_count
+            new_tools = {tool.name for tool in await client.list_tools()}
+            identity = await client.call_tool("get_my_identity", {})
+
+        assert old_tools < new_tools == EXPECTED_FULL_TOOL_CATALOG
+        assert result.structured_content == {"incident": INCIDENT}
+        assert [call.request.headers["Authorization"] for call in incident_route.calls] == [
+            "Token old-token",
+            "Token new-token",
+        ]
+        assert lookups_during_the_call == 1
+        assert [call.request.headers["Authorization"] for call in token_route.calls] == [
+            "Token old-token",
+            "Token new-token",
+        ]
+        assert identity.structured_content["token"]["scopes"] == token_info()["scopes"]
+
+    async def test_identity_calls_during_a_failed_sign_in_backoff_do_not_sign_in_again(
+        self,
+        stdio_env: None,
+        gg_api: Any,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """
+        GIVEN a stdio session whose sign-in fails at startup
+        WHEN get_my_identity is called twice during the backoff
+        THEN both calls fail with the startup failure, and sign-in is not attempted again
+        """
+        monkeypatch.delenv("GITGUARDIAN_PERSONAL_ACCESS_TOKEN")
+        monkeypatch.setenv("ENABLE_LOCAL_OAUTH", "true")
+        sign_ins = 0
+
+        async def failing_sign_in(*_args: Any, **_kwargs: Any) -> str:
+            nonlocal sign_ins
+            sign_ins += 1
+            raise RuntimeError("sign-in failed")
+
+        monkeypatch.setattr(utils, "acquire_single_tenant_token", failing_sign_in)
+        monkeypatch.setattr(client_module, "acquire_single_tenant_token", failing_sign_in)
+
+        async with Client(build_server()) as client:
+            results = [await client.call_tool("get_my_identity", {}, raise_on_error=False) for _ in range(2)]
+
+        assert [result.content[0].text for result in results] == [
+            "Error calling tool 'get_my_identity': The caller lookup failed (RuntimeError)."
+        ] * 2
+        assert sign_ins == 1
 
 
 CONTRACT_KEYS = ("description", "inputSchema", "outputSchema", "annotations")

@@ -11,10 +11,12 @@ import structlog
 from fastmcp import Client
 from fastmcp.exceptions import ToolError
 from fastmcp.exceptions import ValidationError as FastMCPValidationError
+from mcp.shared.exceptions import MCPError
+from mcp.types import INTERNAL_ERROR
 from sentry_sdk.transport import Transport
 
 from gg_api_core.caller import Caller
-from gg_api_core.caller_failure import CallerFailure
+from gg_api_core.caller_failure import CallerFailure, CallerLookupError
 from gg_api_core.client import DownstreamUnauthorizedError
 from gg_api_core.downstream_errors import DownstreamStatus
 from gg_api_core.logging_config import configure_logging
@@ -24,6 +26,7 @@ from gg_api_core.redirects import CrossOriginRedirectError
 from gg_api_core.scopes import MissingScopesError
 from gg_api_core.sentry_integration import (
     _MAX_SCRUB_DEPTH,
+    _before_send_event,
     _scrub_sentry_payload,
     init_sentry,
     is_expected_tool_failure,
@@ -126,6 +129,23 @@ class TestSentryPayloadScrubbing:
         (event,) = sentry_events
         assert password not in json.dumps(event, default=str)
         assert event["exception"]["values"][-1]["type"] == "ValueError"
+
+    def test_an_error_that_replays_a_caller_lookup_failure_is_dropped(self):
+        """
+        GIVEN the protocol error a request gets from a cached caller lookup failure, which an
+              integration such as MCPIntegration may capture where it is raised
+        WHEN Sentry is about to send it
+        THEN it is dropped, since the failed lookup reported the failure; other errors are sent
+        """
+        replay = _caused_by(
+            MCPError(INTERNAL_ERROR, "The caller lookup failed with GitGuardian API status 429."),
+            CallerLookupError(CallerFailure("HTTPStatusError", DownstreamStatus(429), transient=True)),
+        )
+        unrelated = MCPError(INTERNAL_ERROR, "Something else failed.")
+
+        assert _before_send_event({}, {"exc_info": (MCPError, replay, None)}) is None
+        assert _before_send_event({}, {"exc_info": (MCPError, unrelated, None)}) is not None
+        assert _before_send_event({}, {}) is not None
 
     def test_frame_locals_are_not_sent(self, sentry_events):
         """
@@ -435,12 +455,13 @@ class TestExpectedToolFailures:
         assert span["status"] == "internal_error"
         assert span["data"]["mcp.tool.failure_kind"] == "expected"
 
-    async def test_a_crash_is_reported_and_marked_unexpected(self, sentry_capture):
+    async def test_a_crash_is_reported_and_marked_unexpected(self, sentry_capture, caplog):
         sentry_events, sentry_transactions = sentry_capture
         """
         GIVEN a real MCP tool that crashes
         WHEN it is called through the middleware stack
-        THEN one Sentry error event is sent, and its span is failed and marked unexpected
+        THEN one Sentry error event is sent, the failure is logged with its traceback, and its span is
+             failed and marked unexpected
         """
         mcp = get_mcp_server("Sentry unexpected failure test")
         mcp.get_caller = AsyncMock(return_value=Caller({}, "miss"))
@@ -449,6 +470,7 @@ class TestExpectedToolFailures:
         async def crashing_tool():
             raise KeyError("results")
 
+        caplog.set_level(logging.INFO)
         with sentry_sdk.start_transaction(name="tool-crash"):
             async with Client(mcp) as client:
                 with pytest.raises(ToolError):
@@ -456,23 +478,37 @@ class TestExpectedToolFailures:
         sentry_sdk.flush()
 
         assert len(sentry_events) == 1
+        (failed_call,) = [r for r in caplog.records if r.getMessage() == "tool_call_failed"]
+        assert failed_call.exc_info
         (span,) = [span for span in sentry_transactions[0]["spans"] if span["op"] == "mcp.server"]
         assert span["data"]["mcp.tool.failure_kind"] == "unexpected"
 
-    async def test_a_caller_lookup_defect_is_one_event_however_many_calls_it_fails(self, sentry_capture, caplog):
+    @pytest.mark.parametrize(
+        ("failure", "error_type", "upstream_status"),
+        [
+            pytest.param(RuntimeError("lookup bug"), "RuntimeError", None, id="defect"),
+            pytest.param(_status_error(429), "HTTPStatusError", 429, id="rate-limited"),
+            pytest.param(_status_error(503), "HTTPStatusError", 503, id="api-503"),
+            pytest.param(httpx.ReadTimeout("timed out"), "ReadTimeout", None, id="timeout"),
+        ],
+    )
+    async def test_a_failed_caller_lookup_is_one_event_however_many_calls_it_fails(
+        self, sentry_capture, caplog, failure, error_type, upstream_status
+    ):
         """
-        GIVEN a caller lookup that fails inside the server, then two tool calls during its backoff:
-              one stopped by the scope check, one tool that reads the token info itself
+        GIVEN a caller lookup that fails in a way no caller can act on, then two tool calls during its
+              backoff: one stopped by the scope check, one tool that reads the token info itself
         WHEN both calls fail
         THEN Sentry gets one event, the lookup's own error with its traceback; each call fails its
-             span as unexpected and logs a failure line without repeating the traceback
+             span as unexpected and logs a failure line with the upstream status, without repeating
+             the traceback
         """
         sentry_events, sentry_transactions = sentry_capture
-        mcp = get_mcp_server("Sentry lookup defect test")
-        mcp.get_personal_access_token = lambda: "tok-defect"
+        mcp = get_mcp_server("Sentry lookup failure test")
+        mcp.get_personal_access_token = lambda: "tok-failing-lookup"
 
         def _lookup_bug_origin() -> dict:
-            raise RuntimeError("lookup bug")
+            raise failure
 
         async def fetch_token_info() -> dict:
             return _lookup_bug_origin()
@@ -497,8 +533,8 @@ class TestExpectedToolFailures:
         sentry_sdk.flush()
 
         (event,) = sentry_events
-        (exception,) = event["exception"]["values"]
-        assert exception["type"] == "RuntimeError"
+        exception = event["exception"]["values"][-1]
+        assert exception["type"] == error_type
         assert "_lookup_bug_origin" in [frame["function"] for frame in exception["stacktrace"]["frames"]]
         spans = [span for span in sentry_transactions[0]["spans"] if span["op"] == "mcp.server"]
         assert [span["data"]["mcp.tool.failure_kind"] for span in spans] == ["unexpected", "unexpected"]
@@ -507,4 +543,5 @@ class TestExpectedToolFailures:
         assert lookup_failure.exc_info
         failed_calls = [r for r in caplog.records if r.getMessage() == "tool_call_failed"]
         assert [r.tool for r in failed_calls] == ["scoped_tool", "token_reading_tool"]
+        assert [getattr(r, "upstream_status", None) for r in failed_calls] == [upstream_status] * 2
         assert not any(r.exc_info for r in failed_calls)

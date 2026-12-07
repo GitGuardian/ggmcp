@@ -13,9 +13,9 @@ from fastmcp.server.lifespan import ContextManagerLifespan, Lifespan, LifespanCo
 from fastmcp.tools import Tool
 from typing_extensions import override
 
-from gg_api_core.caller import CallerCache, CallerResult, current_caller, require_caller
-from gg_api_core.caller_boundary import tool_error
-from gg_api_core.caller_failure import CallerFailure, CallerLookupError
+from gg_api_core.caller import CallerCache, CallerResult, report_lookup_failure, require_caller
+from gg_api_core.caller_boundary import tool_token_info
+from gg_api_core.caller_failure import CallerFailure
 from gg_api_core.client import GitGuardianClient
 from gg_api_core.icons import get_gitguardian_icons
 from gg_api_core.middleware import (
@@ -31,7 +31,7 @@ from gg_api_core.oauth_proxy_auth import (
     create_oauth_proxy,
 )
 from gg_api_core.settings import get_settings
-from gg_api_core.utils import get_client
+from gg_api_core.utils import get_client, single_tenant_credential_generation
 from gg_api_core.version import APP_VERSION
 
 # Configure logger
@@ -87,20 +87,28 @@ class AbstractGitGuardianFastMCP(FastMCP, ABC):
         """Get the personal access token for the current request"""
         pass
 
+    def credential_generation(self) -> int:
+        """Tell apart the tokens the process holds in turn, when it holds the token itself."""
+        return 0
+
     async def get_caller(self) -> CallerResult:
         """Resolve the caller through the per-token cache."""
         try:
             token = self.get_personal_access_token()
         except ValidationError as exc:
-            return CallerFailure(type(exc).__name__)
-        return await self._caller_cache.resolve(token, self._fetch_token_info_from_api)
+            failure = CallerFailure(type(exc).__name__)
+            report_lookup_failure(exc, failure)
+            return failure
+        return await self._caller_cache.resolve(
+            token, self._fetch_token_info_from_api, generation=self.credential_generation()
+        )
 
     async def get_token_info(self) -> dict[str, Any]:
-        """Read the message's snapshot or resolve through the server cache, from a tool body."""
-        try:
-            return require_caller(current_caller() or await self.get_caller()).token_info
-        except CallerLookupError as exc:
-            raise tool_error(exc) from exc
+        """Read the caller's token info from a tool body; outside a message, through this server's cache."""
+        return await tool_token_info(self._cached_token_info)
+
+    async def _cached_token_info(self) -> dict[str, Any]:
+        return require_caller(await self.get_caller()).token_info
 
     async def get_client(self) -> GitGuardianClient:
         return await get_client(
@@ -186,6 +194,11 @@ class GitGuardianLocalOAuthMCP(AbstractGitGuardianFastMCP):
     def get_personal_access_token(self) -> str | None:
         # It will be actually provided within the client by the OAuth flow, or from the filesystem storage
         return None
+
+    @override
+    def credential_generation(self) -> int:
+        # The client replaces a token the API rejects, and the next message is the new token's.
+        return single_tenant_credential_generation()
 
 
 class GitGuardianPATEnvMCP(AbstractGitGuardianFastMCP):

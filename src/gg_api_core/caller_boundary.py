@@ -3,8 +3,8 @@
 The cache stays independent of the SDK and raises CallerLookupError. Left as is,
 that error is logged with a traceback by FastMCP when it escapes a tool body, and
 by the MCP SDK when it escapes a protocol handler, on every replay of a cached
-failure. Those tracebacks show only where the replay surfaced: a lookup defect
-was already logged once, with its own traceback, by the lookup that hit it.
+failure. Those tracebacks show only where the replay surfaced: the lookup that
+failed already logged it, with its own traceback, when it needed reporting.
 Both translations keep the CallerLookupError as the cause, so failure logging,
 Sentry and the 401 challenge read the same failure.
 """
@@ -15,9 +15,10 @@ from fastmcp.exceptions import ToolError
 from mcp.shared.exceptions import MCPError
 from mcp.types import INTERNAL_ERROR
 
-from gg_api_core.caller import TokenLookup, request_token_info
+from gg_api_core.caller import TokenLookup, current_caller, require_caller
 from gg_api_core.caller_failure import CallerLookupError
 from gg_api_core.request_headers import current_tool
+from gg_api_core.utils import get_client
 
 
 def tool_error(exc: CallerLookupError) -> ToolError:
@@ -31,9 +32,23 @@ def protocol_error(exc: CallerLookupError) -> MCPError:
     return MCPError(INTERNAL_ERROR, str(exc))
 
 
-async def tool_token_info(fetch: TokenLookup) -> dict[str, Any]:
-    """Read the caller's token info from a tool body."""
+async def tool_token_info(standalone_lookup: TokenLookup | None = None) -> dict[str, Any]:
+    """Read the caller's token info from a tool body, before the tool needs a client.
+
+    Inside an MCP message this is the message's caller: a cached failure refuses
+    the call without signing in or looking the token up again. Outside a message,
+    such as a tool called from Python, the token is looked up with
+    standalone_lookup, through a client by default.
+    """
+    caller = current_caller()
     try:
-        return await request_token_info(fetch)
+        if caller is not None:
+            return require_caller(caller).token_info
+        return await (standalone_lookup or _token_info_through_client)()
     except CallerLookupError as exc:
         raise tool_error(exc) from exc
+
+
+async def _token_info_through_client() -> dict[str, Any]:
+    client = await get_client()
+    return await client.get_current_token_info()
