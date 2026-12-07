@@ -244,6 +244,55 @@ class TestSentryCaptureOwnership:
         assert "mcp.tool.result.is_error" not in span["data"]
         assert span.get("status") in (None, "ok")
 
+    @pytest.mark.xfail(strict=True, reason="SI-5139: a root MCP span's arguments reach the trace context")
+    @pytest.mark.parametrize(
+        ("traces_sample_rate", "expected_transactions"), [("1.0", 2), ("0", 0)], ids=["sampled", "tracing-off"]
+    )
+    async def test_root_tool_call_keeps_its_arguments_out_of_sentry(
+        self, monkeypatch, traces_sample_rate, expected_transactions
+    ):
+        """
+        GIVEN a tool call with no enclosing transaction, as over stdio, so its MCP span is the root
+        WHEN one call succeeds and one fails unexpectedly
+        THEN no transaction or error event carries the argument, and the request ID survives
+        """
+        events: list[dict] = []
+        transactions: list[dict] = []
+        monkeypatch.setenv("SENTRY_TRACES_SAMPLE_RATE", traces_sample_rate)
+        _init_local_sentry(monkeypatch, events, transactions)
+        monkeypatch.setattr("gg_api_core.middleware.get_http_headers", lambda: {"x-request-id": "req-root"})
+        canary = "pasted-secret-canary"
+
+        mcp = get_mcp_server("Sentry root span test")
+        mcp._fetch_token_scopes_from_api = AsyncMock(return_value=set())
+        mcp.get_token_info = AsyncMock(return_value={})
+
+        @mcp.tool(name="search_incidents")
+        async def search_incidents(search: str, fail: bool = False):
+            if fail:
+                raise RuntimeError("search exploded")
+            return "found"
+
+        try:
+            async with Client(mcp) as client:
+                await client.call_tool("search_incidents", {"search": canary})
+                with pytest.raises(ToolError):
+                    await client.call_tool("search_incidents", {"search": canary, "fail": True})
+            sentry_sdk.flush()
+        finally:
+            sentry_sdk.get_global_scope().set_client(None)
+
+        (event,) = events
+        assert len(transactions) == expected_transactions
+        assert canary not in json.dumps([*events, *transactions], default=str)
+        for outgoing in (event, *transactions):
+            trace = outgoing["contexts"]["trace"]
+            assert trace["op"] == "mcp.server"
+            assert trace["data"]["mcp.tool.name"] == "search_incidents"
+            assert trace["data"]["request_id"] == "req-root"
+            assert not any(key.startswith("mcp.request.argument.") for key in trace["data"])
+        assert event["tags"]["request_id"] == "req-root"
+
     def test_rendered_traceback_remains_scrubbed(self, sentry_events, capsys):
         """
         GIVEN an exception log containing credentials
