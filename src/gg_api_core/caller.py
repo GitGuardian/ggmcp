@@ -13,7 +13,7 @@ from typing import Any, Literal
 import httpx
 
 from gg_api_core.caller_failure import CallerFailure, CallerLookupError
-from gg_api_core.client import caused_by_downstream_401
+from gg_api_core.downstream_errors import downstream_status, find_downstream_rejection
 
 FRESH_SECONDS = 300.0
 RETRY_AFTER_FAILURE_SECONDS = 30.0
@@ -157,10 +157,9 @@ class CallerCache:
 
 
 def _lookup_failure(exc: Exception) -> CallerFailure:
-    error_class = type(exc).__name__
-    if caused_by_downstream_401(exc):
-        return CallerFailure(error_class, status_code=401)
-    if isinstance(exc, httpx.HTTPStatusError):
-        status = exc.response.status_code
-        return CallerFailure(error_class, status, transient=status == 429 or 500 <= status < 600)
-    return CallerFailure(error_class, transient=isinstance(exc, httpx.TimeoutException))
+    status = find_downstream_rejection(exc) or downstream_status(exc)
+    if status is not None:
+        transient = status.code == 429 or 500 <= status.code < 600
+    else:
+        transient = isinstance(exc, httpx.TimeoutException)
+    return CallerFailure(type(exc).__name__, status, transient=transient)

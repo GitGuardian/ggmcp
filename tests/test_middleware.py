@@ -13,6 +13,7 @@ from mcp.types import ClientCapabilities, Implementation, InitializeRequestParam
 
 from gg_api_core.caller import Caller, current_caller
 from gg_api_core.caller_failure import CallerFailure, CallerLookupError
+from gg_api_core.downstream_errors import DownstreamStatus
 from gg_api_core.log_context import record_downstream_call, record_truncation
 from gg_api_core.logging_config import configure_logging
 from gg_api_core.mcp_server import get_mcp_server
@@ -316,7 +317,7 @@ class TestRequestLoggingContextMiddleware:
         flags: list[bool] = []
         monkeypatch.setattr("gg_api_core.middleware.mark_downstream_unauthorized", lambda: flags.append(True))
         handler = AsyncMock()
-        server = FakeServer(CallerFailure("HTTPStatusError", status_code=401))
+        server = FakeServer(CallerFailure("HTTPStatusError", DownstreamStatus(401)))
         auth = DownstreamUnauthorizedMiddleware()
 
         async def authorize(ctx):

@@ -11,9 +11,7 @@ from dataclasses import dataclass, field
 from typing import Any
 from urllib.parse import urlparse
 
-import httpx
-
-from gg_api_core.caller_failure import CallerLookupError
+from gg_api_core.downstream_errors import DownstreamStatus, downstream_status
 from gg_api_core.scopes import MissingScopesError
 from gg_api_core.sentry_integration import is_expected_tool_failure
 
@@ -135,31 +133,24 @@ def record_truncation() -> None:
         stats.truncated = True
 
 
-_SERVER_FAULT_CLIENT_CODES = frozenset({408, 429})
-
-
 def _qualified_name(exc: BaseException) -> str:
     cls = type(exc)
     module = getattr(cls, "__module__", "")
     return cls.__name__ if module in ("builtins", "") else f"{module}.{cls.__name__}"
 
 
-def _find_status_error(
-    exc: BaseException, _seen: set[int] | None = None
-) -> httpx.HTTPStatusError | CallerLookupError | None:
+def _find_downstream_status(exc: BaseException, _seen: set[int] | None = None) -> DownstreamStatus | None:
     """Find a downstream status through causes and exception groups."""
     seen = _seen if _seen is not None else set()
     current: BaseException | None = exc
     while current is not None and id(current) not in seen:
-        if isinstance(current, httpx.HTTPStatusError) or (
-            isinstance(current, CallerLookupError) and current.status_code is not None
-        ):
-            return current
+        if (status := downstream_status(current)) is not None:
+            return status
         seen.add(id(current))
 
         if isinstance(current, BaseExceptionGroup):
             for nested in current.exceptions:
-                found = _find_status_error(nested, seen)
+                found = _find_downstream_status(nested, seen)
                 if found is not None:
                     return found
 
@@ -172,47 +163,24 @@ def _find_status_error(
     return None
 
 
-_GG_ERROR_CODE_MAX_LENGTH = 64
-
-
-def _gg_error_code(response: httpx.Response) -> str | None:
-    """Read a bounded machine error code without logging ``detail`` prose."""
-    try:
-        body = response.json()
-    except Exception:
-        return None
-    if not isinstance(body, dict):
-        return None
-    for key in ("code", "error"):
-        value = body.get(key)
-        if isinstance(value, str) and value and len(value) <= _GG_ERROR_CODE_MAX_LENGTH:
-            return value
-    return None
-
-
 def classify_failure(exc: BaseException, *, method: str | None = None) -> dict[str, Any]:
     """Turn an exception and its request operation into status and ownership fields."""
     failure: dict[str, Any] = {"error_class": _qualified_name(exc)}
     if isinstance(exc, MissingScopesError):
         failure["missing_scopes"] = exc.missing_scopes
 
-    status_error = _find_status_error(exc)
-    if status_error is None:
+    status = _find_downstream_status(exc)
+    if status is None:
         # No HTTP status anywhere in the chain. Invalid arguments, a deliberate refusal
         # and missing scopes are the caller's to fix, the same failures Sentry counts as
         # expected; a bug in our code, a timeout or a refused redirect is ours.
         failure["fault"] = "client" if is_expected_tool_failure(exc, method=method) else "server"
         return failure
 
-    if isinstance(status_error, httpx.HTTPStatusError):
-        status = status_error.response.status_code
-        if code := _gg_error_code(status_error.response):
-            failure["gg_error_code"] = code
-    else:
-        status = status_error.status_code
-        assert status is not None
-    failure["upstream_status"] = status
-    failure["fault"] = "client" if 400 <= status < 500 and status not in _SERVER_FAULT_CLIENT_CODES else "server"
+    failure["upstream_status"] = status.code
+    failure["fault"] = "client" if status.is_client_fault else "server"
+    if status.gg_error_code is not None:
+        failure["gg_error_code"] = status.gg_error_code
 
     return failure
 

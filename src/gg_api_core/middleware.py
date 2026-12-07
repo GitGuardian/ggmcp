@@ -17,7 +17,7 @@ from typing_extensions import override
 
 from gg_api_core.caller import Caller, CallerResult, bind_caller, current_caller, require_caller
 from gg_api_core.caller_failure import CallerFailure, CallerLookupError
-from gg_api_core.client import caused_by_downstream_401
+from gg_api_core.downstream_errors import find_downstream_rejection
 from gg_api_core.log_context import (
     classify_failure,
     derive_caller_identity,
@@ -179,11 +179,11 @@ class DownstreamUnauthorizedMiddleware(Middleware):
             caller = current_caller()
             # Tool dispatch makes the same check inside its logging boundary,
             # so the refusal carries the tool name and is recorded on its span.
-            if context.method != _TOOL_CALL_METHOD and isinstance(caller, CallerFailure) and caller.status_code == 401:
+            if context.method != _TOOL_CALL_METHOD and isinstance(caller, CallerFailure) and caller.rejected:
                 raise CallerLookupError(caller)
             return await call_next(context)
         except Exception as exc:
-            if caused_by_downstream_401(exc):
+            if find_downstream_rejection(exc) is not None:
                 mark_downstream_unauthorized()
             raise
 
@@ -239,7 +239,7 @@ class ScopeFilteringMiddleware(Middleware):
         required = self._mcp_server._tool_scopes.get(tool_name, set())
         caller = await self._caller()
         if isinstance(caller, CallerFailure):
-            if caller.status_code == 401:
+            if caller.rejected:
                 raise ToolError(
                     f"Tool '{tool_name}' was not run: the GitGuardian API rejected this token as expired, "
                     "revoked, or invalid. Authenticate again."

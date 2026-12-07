@@ -13,7 +13,7 @@ from uuid import UUID
 import httpx
 from pydantic import TypeAdapter, ValidationError
 
-from gg_api_core.caller_failure import CallerLookupError
+from gg_api_core.downstream_errors import DownstreamError, DownstreamStatus
 from gg_api_core.log_context import record_downstream_call, record_downstream_wait, record_truncation
 from gg_api_core.redirects import MAX_REDIRECTS, request_following_same_origin
 from gg_api_core.request_headers import DEFAULT_USER_AGENT, build_request_headers
@@ -202,30 +202,11 @@ def describe_api_error(response: httpx.Response) -> str:
     return message
 
 
-class DownstreamUnauthorizedError(Exception):
-    """Raised when the downstream GitGuardian API returns 401.
+class DownstreamUnauthorizedError(DownstreamError):
+    """An API 401 that middleware bridges to a client authentication challenge."""
 
-    Bridged to an HTTP 401 + ``WWW-Authenticate`` response by middleware so
-    the MCP client can re-run the OAuth flow.
-    """
-
-
-def caused_by_downstream_401(exc: BaseException | None) -> bool:
-    """Whether a downstream 401 is anywhere in the exception chain.
-
-    FastMCP wraps an exception raised by a tool in a ToolError, so the
-    DownstreamUnauthorizedError is usually the cause, not the exception itself.
-    """
-    seen: set[int] = set()
-    current = exc
-    while current is not None and id(current) not in seen:
-        if isinstance(current, DownstreamUnauthorizedError) or (
-            isinstance(current, CallerLookupError) and current.status_code == 401
-        ):
-            return True
-        seen.add(id(current))
-        current = current.__cause__ or current.__context__
-    return False
+    def __init__(self, message: str, *, status: DownstreamStatus = DownstreamStatus(401)) -> None:
+        super().__init__(message, status)
 
 
 class IncidentSeverity(str, Enum):
@@ -768,7 +749,9 @@ class GitGuardianClient:
                 if privacy_mode:
                     logger.debug(f"Error response content: {e.response.text}")
                 if e.response.status_code == 401:
-                    raise DownstreamUnauthorizedError(f"GitGuardian API returned 401 for {url}") from e
+                    raise DownstreamUnauthorizedError(
+                        f"GitGuardian API returned 401 for {url}", status=DownstreamStatus.from_response(e.response)
+                    ) from e
                 # Same exception type, so status checks and failure classification are
                 # unchanged. Tools pass this message to the agent.
                 raise httpx.HTTPStatusError(

@@ -503,6 +503,27 @@ class TestRejectedToken:
 
 
 class TestThrottledTokenLookup:
+    async def test_failed_scope_lookup_keeps_the_api_code_on_the_first_call_and_replay(
+        self, mcp_client, gg_api, caplog
+    ):
+        token_route = gg_api.get("/api_tokens/self").respond(
+            HTTPStatus.TOO_MANY_REQUESTS,
+            headers={"Retry-After": "60"},  # The API client's retry budget is shorter.
+            json={"code": "rate_limited", "detail": "Do not forward this upstream detail."},
+        )
+
+        for request_id in (1, 2):
+            result = await call_tool(mcp_client, "get_internal_incident", {"incident_id": 77}, request_id=request_id)
+            assert "this token's scopes could not be checked" in tool_error_text(result)
+            assert "Do not forward" not in tool_error_text(result)
+
+        assert token_route.call_count == 1
+        failures = [r for r in caplog.records if r.getMessage() == "tool_call_failed"]
+        assert [(r.upstream_status, r.gg_error_code, r.failure_kind) for r in failures] == [
+            (429, "rate_limited", "unexpected"),
+            (429, "rate_limited", "unexpected"),
+        ]
+
     async def test_a_throttled_lookup_runs_the_tool_with_the_last_good_token_info(
         self, mcp_client, gg_api, monkeypatch, no_retry_delay
     ):

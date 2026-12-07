@@ -16,6 +16,7 @@ from sentry_sdk.transport import Transport
 from gg_api_core.caller import Caller
 from gg_api_core.caller_failure import CallerFailure
 from gg_api_core.client import DownstreamUnauthorizedError
+from gg_api_core.downstream_errors import DownstreamStatus
 from gg_api_core.logging_config import configure_logging
 from gg_api_core.mcp_server import get_mcp_server
 from gg_api_core.model_arguments import ToolBodyError
@@ -398,7 +399,7 @@ class TestExpectedToolFailures:
         with sentry_sdk.start_transaction(name="tool-rejected-token"):
             async with Client(mcp) as client:
                 lookup.reset_mock()
-                lookup.return_value = CallerFailure("DownstreamUnauthorizedError", status_code=401)
+                lookup.return_value = CallerFailure("DownstreamUnauthorizedError", DownstreamStatus(401))
                 with pytest.raises(ToolError, match="Authenticate again"):
                     await client.call_tool("scoped_tool", {})
         lookup.assert_awaited_once()

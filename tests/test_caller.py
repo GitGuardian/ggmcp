@@ -9,6 +9,7 @@ from gg_api_core import caller as caller_module
 from gg_api_core.caller import Caller, CallerCache, require_caller
 from gg_api_core.caller_failure import CallerFailure, CallerLookupError
 from gg_api_core.client import DownstreamUnauthorizedError
+from gg_api_core.downstream_errors import DownstreamStatus, downstream_status
 
 TOKEN_INFO = {"id": "tok-uuid", "scopes": ["scan", "incidents:read"], "member_id": 480870, "workspace_id": 8}
 
@@ -154,10 +155,10 @@ class TestCallerCache:
         first = await cache.resolve("tok", lookup)
         second = await cache.resolve("tok", lookup)
 
-        assert first == second == CallerFailure("HTTPStatusError", status_code=429, transient=True)
+        assert first == second == CallerFailure("HTTPStatusError", DownstreamStatus(429), transient=True)
         with pytest.raises(CallerLookupError) as error:
             require_caller(second)
-        assert error.value.status_code == 429
+        assert downstream_status(error.value) == DownstreamStatus(429)
         assert error.value.__cause__ is None
         assert error.value.__context__ is None
         assert "details from upstream" not in str(error.value)

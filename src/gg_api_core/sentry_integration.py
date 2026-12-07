@@ -27,11 +27,10 @@ except ImportError:
     SPANSTATUS = None
     LoggingIntegration = None
 
-import httpx
 from fastmcp.exceptions import NotFoundError, ToolError
 from fastmcp.exceptions import ValidationError as ArgumentValidationError
 
-from .caller_failure import CallerLookupError
+from .downstream_errors import downstream_status
 from .sanitization import SENSITIVE_DATA_PLACEHOLDER, scrub_by_name, scrub_by_value, scrub_mapping
 from .scopes import MissingScopesError
 from .settings import SentrySettings
@@ -49,8 +48,6 @@ _MCP_REQUEST_ARGUMENT_PREFIX = "mcp.request.argument."
 _MCP_TOOL_RESULT_IS_ERROR = "mcp.tool.result.is_error"
 # "expected" (a refusal the caller can act on) or "unexpected" (a defect to fix).
 _MCP_TOOL_FAILURE_KIND = "mcp.tool.failure_kind"
-# 4xx answers that say the API is overloaded or slow rather than that the request was wrong.
-_UPSTREAM_TROUBLE_STATUSES = frozenset({408, 429})
 _SENTRY_CUSTOM_DATA_KEYS = ("contexts", "extra")
 # Query strings carry tool arguments (users paste secrets into `search`) and OAuth
 # parameters, and request bodies carry the OAuth token form. Neither reaches Sentry:
@@ -284,9 +281,8 @@ def is_expected_tool_failure(exception: BaseException, *, method: str | None = N
     # The request operation gives the lookup context independently of error wording.
     if method == "tools/call" and isinstance(root, NotFoundError):
         return True
-    if isinstance(root, (httpx.HTTPStatusError, CallerLookupError)):
-        status = root.response.status_code if isinstance(root, httpx.HTTPStatusError) else root.status_code
-        return status is not None and 400 <= status < 500 and status not in _UPSTREAM_TROUBLE_STATUSES
+    if (status := downstream_status(root)) is not None:
+        return status.is_client_fault
     return type(root) is ToolError or isinstance(root, MissingScopesError)
 
 

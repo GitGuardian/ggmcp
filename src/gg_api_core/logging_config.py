@@ -9,8 +9,7 @@ import structlog
 from starlette.requests import ClientDisconnect
 from structlog.types import EventDict, Processor, WrappedLogger
 
-from gg_api_core.caller_failure import CallerLookupError
-from gg_api_core.client import DownstreamUnauthorizedError, caused_by_downstream_401
+from gg_api_core.downstream_errors import find_downstream_rejection, rejected_status
 from gg_api_core.sanitization import scrub_by_name, scrub_by_value
 from gg_api_core.version import APP_VERSION
 
@@ -80,9 +79,9 @@ def _drop_rejected_tokens(record: logging.LogRecord) -> bool:
         record.levelno >= logging.ERROR
         and record.name in _REJECTED_TOKEN_LOGGERS
         and record.exc_info
-        and caused_by_downstream_401(record.exc_info[1])
+        and find_downstream_rejection(record.exc_info[1]) is not None
     ):
-        rejected_token_itself = isinstance(record.exc_info[1], (DownstreamUnauthorizedError, CallerLookupError))
+        rejected_token_itself = rejected_status(record.exc_info[1]) is not None
         if rejected_token_itself and not logging.getLogger().isEnabledFor(logging.DEBUG):
             return False
         record.levelno = logging.WARNING

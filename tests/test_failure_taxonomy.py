@@ -6,6 +6,7 @@ from fastmcp.exceptions import NotFoundError, ToolError
 from fastmcp.exceptions import ValidationError as FastMCPValidationError
 
 from gg_api_core.client import DownstreamUnauthorizedError
+from gg_api_core.downstream_errors import find_downstream_rejection
 from gg_api_core.log_context import classify_failure
 from gg_api_core.model_arguments import ToolBodyError
 from gg_api_core.redirects import CrossOriginRedirectError
@@ -89,6 +90,27 @@ class TestClassifyFailure:
         assert failure["upstream_status"] == 401
         assert failure["fault"] == "client"
         assert failure["error_class"] == "gg_api_core.client.DownstreamUnauthorizedError"
+
+    @pytest.mark.parametrize(
+        ("body", "code"),
+        [
+            ({"code": "rate_limited", "error": "fallback"}, "rate_limited"),
+            ({"code": "x" * 65, "error": "rate_limited"}, "rate_limited"),
+            ({"error": "x" * 65, "detail": "upstream detail"}, None),
+            ("not JSON", None),
+        ],
+    )
+    def test_logs_only_bounded_machine_codes(self, body, code):
+        failure = classify_failure(_status_error(429, body))
+
+        assert failure["upstream_status"] == 429
+        assert failure.get("gg_error_code") == code
+
+    def test_an_untranslated_http_error_does_not_trigger_a_gitguardian_challenge(self):
+        exc = _caused_by(ToolError("other HTTP request"), _status_error(401))
+
+        assert classify_failure(exc)["upstream_status"] == 401
+        assert find_downstream_rejection(exc) is None
 
     def test_finds_the_status_inside_an_exception_group(self):
         """
