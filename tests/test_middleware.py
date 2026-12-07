@@ -11,7 +11,9 @@ from fastmcp import Client
 from fastmcp.tools import ToolResult
 from mcp.types import ClientCapabilities, Implementation, InitializeRequestParams, TextContent
 
-from gg_api_core.log_context import clear_caller_identity_cache, record_downstream_call, record_truncation
+from gg_api_core.caller import Caller
+from gg_api_core.client import DownstreamUnauthorizedError
+from gg_api_core.log_context import record_downstream_call, record_truncation
 from gg_api_core.logging_config import configure_logging
 from gg_api_core.mcp_server import get_mcp_server
 from gg_api_core.middleware import RequestLoggingContextMiddleware, ToolCallLoggingMiddleware
@@ -60,18 +62,11 @@ class FakeServer:
     def get_personal_access_token(self):
         return self._token
 
-    async def get_token_info(self):
+    async def get_caller(self):
         self.token_info_calls += 1
         if isinstance(self._token_info, Exception):
             raise self._token_info
-        return self._token_info
-
-
-@pytest.fixture(autouse=True)
-def _clean_identity_cache():
-    clear_caller_identity_cache(all_tokens=True)
-    yield
-    clear_caller_identity_cache(all_tokens=True)
+        return Caller(self._token_info, "miss")
 
 
 class TestToolCallLoggingMiddleware:
@@ -264,7 +259,7 @@ class TestRequestLoggingContextMiddleware:
         """
         GIVEN a message from an authenticated caller over HTTP
         WHEN the message is handled
-        THEN account, workspace, member, token, session and user-agent fields are all bound
+        THEN account, workspace, member, token, session, user-agent and cache outcome fields are all bound
         """
         seen: dict = {}
 
@@ -283,6 +278,7 @@ class TestRequestLoggingContextMiddleware:
         assert seen["mcp_session_id"] == "sess-1"
         assert seen["user_agent"] == "cursor/1.4.0"
         assert seen["token_scopes_hash"]
+        assert seen["caller_cache"] == "miss"
 
     async def test_all_bound_fields_are_released_after_the_message(self, monkeypatch):
         """
@@ -299,25 +295,34 @@ class TestRequestLoggingContextMiddleware:
 
         assert structlog.contextvars.get_contextvars() == {}
 
-    async def test_unresolvable_caller_identity_does_not_fail_the_message(self):
+    @pytest.mark.parametrize(
+        ("failure", "outcome", "flagged"),
+        [(RuntimeError("API unavailable"), "error", False), (DownstreamUnauthorizedError("401"), "rejected", True)],
+        ids=["lookup-failed", "token-rejected"],
+    )
+    async def test_unresolvable_caller_identity_does_not_fail_the_message(self, monkeypatch, failure, outcome, flagged):
         """
-        GIVEN a token the API rejects
+        GIVEN a caller whose token lookup fails, or whose token the API rejects
         WHEN the message is handled
-        THEN the message still runs, without the identity fields
+        THEN the message still runs without identity fields, the cache outcome says why,
+             and only a rejected token flags the request for the 401 challenge
         """
         seen: dict = {}
+        flags: list[bool] = []
 
         async def call_next(ctx):
             seen.update(structlog.contextvars.get_contextvars())
             return "ok"
 
-        server = FakeServer(token_info=RuntimeError("401 Unauthorized"))
+        monkeypatch.setattr("gg_api_core.middleware.mark_downstream_unauthorized", lambda: flags.append(True))
+        server = FakeServer(token_info=failure)
         result = await RequestLoggingContextMiddleware(server).on_message(_message_ctx(), call_next)
 
         assert result == "ok"
         assert seen["request_id"]
         assert "account_id" not in seen
-        assert "workspace_id" not in seen
+        assert seen["caller_cache"] == outcome
+        assert bool(flags) is flagged
 
     async def test_binds_the_client_a_request_declares(self):
         """
@@ -375,8 +380,7 @@ class TestRequestLoggingContextMiddleware:
         THEN rendered lines from downstream middleware carry the request identity
         """
         mcp = get_mcp_server("Test Server")
-        mcp._fetch_token_scopes_from_api = AsyncMock(return_value={"scan"})
-        mcp.get_token_info = AsyncMock(return_value=TOKEN_INFO)
+        mcp.get_caller = AsyncMock(return_value=Caller(TOKEN_INFO, "miss"))
 
         @mcp.tool(name="ping_tool", description="Tool used to drive the middleware stack")
         async def ping_tool():

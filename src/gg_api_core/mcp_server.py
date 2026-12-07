@@ -1,10 +1,7 @@
 """Simplified GitGuardian MCP Server with scope-based tool filtering."""
 
-import hashlib
 import logging
-import time
 from abc import ABC, abstractmethod
-from collections import OrderedDict
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from enum import Enum
@@ -16,6 +13,7 @@ from fastmcp.server.dependencies import get_access_token
 from fastmcp.tools import Tool
 from typing_extensions import override
 
+from gg_api_core.caller import Caller, CallerCache
 from gg_api_core.client import GitGuardianClient
 from gg_api_core.icons import get_gitguardian_icons
 from gg_api_core.middleware import (
@@ -36,11 +34,6 @@ from gg_api_core.version import APP_VERSION
 # Configure logger
 logger = logging.getLogger(__name__)
 
-# Scope changes and revocations reach tools/list within this delay. A revoked token
-# can still list tools until its entry expires, but every tool call it makes is rejected.
-_TOKEN_INFO_TTL_SECONDS = 300.0
-_TOKEN_INFO_CACHE_MAX_ENTRIES = 512
-
 
 class AuthenticationMode(Enum):
     """Available authentication modes for the MCP server."""
@@ -56,29 +49,24 @@ class AuthenticationMode(Enum):
     OAUTH_PROXY = "OAUTH_PROXY"
 
 
-class CachedTokenInfoMixin:
-    """Mixin for MCP servers that are mono-tenant (only one authenticated identity from startup to close of the server)
+class StartupCallerLookupMixin:
+    """For servers that hold one token for the whole process (stdio).
 
-    Note: This mixin expects to be used with AbstractGitGuardianFastMCP which provides
-    _fetch_token_scopes_from_api() and _fetch_token_info_from_api() methods.
+    Looks the caller up at startup, so the first tools/list is served from the cache.
     """
 
-    _token_scopes: set[str] = set()
-    _token_info: dict[str, Any] | None = None
-
     def __init__(self, *args: Any, **kwargs: Any) -> None:
-        # Add a custom lifespan contextmanager that fetches and cache token scopes and infos
         original_lifespan = kwargs.get("lifespan")
-        kwargs["lifespan"] = self._create_token_scope_lifespan(original_lifespan)
+        kwargs["lifespan"] = self._create_caller_lookup_lifespan(original_lifespan)
         # Call parent __init__ in the MRO chain
         super().__init__(*args, **kwargs)
 
-    def _create_token_scope_lifespan(self, original_lifespan: Any = None) -> Any:
-        """Create a lifespan context manager that fetches token scopes."""
+    def _create_caller_lookup_lifespan(self, original_lifespan: Any = None) -> Any:
+        """Create a lifespan context manager that looks the caller up."""
 
         @asynccontextmanager
-        async def token_scope_lifespan(fastmcp: FastMCP) -> AsyncIterator[dict[str, Any]]:
-            """Lifespan context manager that fetches token scopes on startup."""
+        async def caller_lookup_lifespan(fastmcp: FastMCP) -> AsyncIterator[dict[str, Any]]:
+            """Lifespan context manager that looks the caller up on startup."""
             context_result: dict[str, Any] = {}
 
             # Call the original lifespan if provided
@@ -86,9 +74,8 @@ class CachedTokenInfoMixin:
                 async with original_lifespan(fastmcp) as original_context:
                     context_result = original_context
 
-            # Cache scopes at startup (single token throughout lifespan)
             try:
-                self._token_scopes = await self._fetch_token_scopes_from_api()  # type: ignore[attr-defined]
+                await self.get_caller()  # type: ignore[attr-defined]
             except Exception as e:
                 logger.warning(f"Failed to fetch token scopes during startup: {str(e)}")
                 logger.warning("Some tools may not be available if scope detection fails")
@@ -97,15 +84,7 @@ class CachedTokenInfoMixin:
             # Yield the context (from original lifespan if provided)
             yield context_result
 
-        return token_scope_lifespan
-
-    async def get_token_info(self) -> dict[str, Any]:
-        """Return the token info dictionary."""
-        if self._token_info is not None:
-            return self._token_info
-
-        self._token_info = await self._fetch_token_info_from_api()  # type: ignore[attr-defined]
-        return self._token_info
+        return caller_lookup_lifespan
 
 
 class AbstractGitGuardianFastMCP(FastMCP, ABC):
@@ -126,6 +105,7 @@ class AbstractGitGuardianFastMCP(FastMCP, ABC):
 
         # Map each tool to its required scopes (instance attribute)
         self._tool_scopes: dict[str, set[str]] = {}
+        self._caller_cache = CallerCache()
 
         # Bind request context before downstream middleware emits logs.
         self.add_middleware(RequestLoggingContextMiddleware(self))
@@ -141,10 +121,17 @@ class AbstractGitGuardianFastMCP(FastMCP, ABC):
         """Get the personal access token for the current request"""
         pass
 
-    @abstractmethod
+    async def get_caller(self) -> Caller:
+        """The caller of the current request, from the per-token cache."""
+        return await self._caller_cache.resolve(self.get_personal_access_token(), self._fetch_token_info_from_api)
+
     async def get_token_info(self) -> dict[str, Any]:
         """Return the token info dictionary."""
-        pass
+        return (await self.get_caller()).token_info
+
+    async def get_scopes(self) -> set[str]:
+        """Return the scopes of the current request's token."""
+        return set((await self.get_caller()).scopes)
 
     async def get_client(self) -> GitGuardianClient:
         return await get_client(
@@ -195,43 +182,15 @@ class AbstractGitGuardianFastMCP(FastMCP, ABC):
         self.add_tool(ModelArgumentsTool.from_function_tool(Tool.from_function(fn, *args, **kwargs), model))
         return fn
 
-    async def _fetch_token_scopes_from_api(self, client: GitGuardianClient | None = None) -> set[str]:
-        """Fetch token scopes from the GitGuardian API.
-
-        Args:
-            client: Optional GitGuardianClient to use. If None, uses self.client.
-                    In HTTP mode, a per-request client should be passed.
-
-        Returns:
-            set: The fetched scopes, or empty set on error
-        """
-        client_to_use = await self.get_client()
-
-        # Fetch the complete token info
-        token_info = await client_to_use.get_current_token_info()
-
-        # Extract scopes
-        scopes = token_info.get("scopes", [])
-
-        return set(scopes)
-
     async def _fetch_token_info_from_api(self) -> dict[str, Any]:
         client = await self.get_client()
         return await client.get_current_token_info()
-
-    async def get_scopes(self) -> set[str]:
-        cached_scopes: set[str] | None = getattr(self, "_token_scopes", None)
-        if cached_scopes:
-            return cached_scopes
-
-        scopes = await self._fetch_token_scopes_from_api()
-        return scopes
 
 
 # Concrete implementations for different authentication modes
 
 
-class GitGuardianLocalOAuthMCP(CachedTokenInfoMixin, AbstractGitGuardianFastMCP):
+class GitGuardianLocalOAuthMCP(StartupCallerLookupMixin, AbstractGitGuardianFastMCP):
     """GitGuardian MCP server using local OAuth flow (stdio mode)."""
 
     authentication_mode = AuthenticationMode.LOCAL_OAUTH_FLOW
@@ -242,7 +201,7 @@ class GitGuardianLocalOAuthMCP(CachedTokenInfoMixin, AbstractGitGuardianFastMCP)
         return None
 
 
-class GitGuardianPATEnvMCP(CachedTokenInfoMixin, AbstractGitGuardianFastMCP):
+class GitGuardianPATEnvMCP(StartupCallerLookupMixin, AbstractGitGuardianFastMCP):
     """GitGuardian MCP server using Personal Access Token from environment variable."""
 
     authentication_mode = AuthenticationMode.PERSONAL_ACCESS_TOKEN_ENV_VAR
@@ -263,18 +222,7 @@ class _BearerTokenMCP(AbstractGitGuardianFastMCP):
     request — :class:`PassThroughTokenVerifier` for raw header mode, or
     :class:`GitGuardianOAuthThinProxy` for OAuth proxy mode. Both classes
     below differ only in :attr:`authentication_mode`.
-
-    Token info, scopes included, is cached per token for
-    ``_TOKEN_INFO_TTL_SECONDS``, so a client that repeats ``tools/list`` does
-    not cost one ``/api_tokens/self`` call each time. Only successful lookups
-    are cached: a token the API rejects is checked again on the next request,
-    so it still triggers re-authentication.
     """
-
-    def __init__(self, *args: Any, **kwargs: Any) -> None:
-        super().__init__(*args, **kwargs)
-        # Keyed by a hash of the token; the token itself is never stored.
-        self._token_info_cache: OrderedDict[str, tuple[float, dict[str, Any]]] = OrderedDict()
 
     @override
     def get_personal_access_token(self) -> str:
@@ -282,24 +230,6 @@ class _BearerTokenMCP(AbstractGitGuardianFastMCP):
         if not access_token:
             raise ValidationError("No access token available - bearer authentication required")
         return access_token.token
-
-    @override
-    async def get_token_info(self) -> dict[str, Any]:
-        key = hashlib.sha256(self.get_personal_access_token().encode()).hexdigest()
-        cached = self._token_info_cache.get(key)
-        if cached is not None and cached[0] > time.monotonic():
-            return cached[1]
-
-        token_info = await self._fetch_token_info_from_api()
-        self._token_info_cache.pop(key, None)
-        while len(self._token_info_cache) >= _TOKEN_INFO_CACHE_MAX_ENTRIES:
-            self._token_info_cache.popitem(last=False)
-        self._token_info_cache[key] = (time.monotonic() + _TOKEN_INFO_TTL_SECONDS, token_info)
-        return token_info
-
-    @override
-    async def get_scopes(self) -> set[str]:
-        return set((await self.get_token_info()).get("scopes", []))
 
 
 class GitGuardianAuthorizationHeaderMCP(_BearerTokenMCP):

@@ -8,9 +8,7 @@ from gg_api_core.mcp_server import get_mcp_server
 @pytest.fixture
 def mcp_server():
     """Fixture to create a GitGuardianFastMCP instance."""
-    server = get_mcp_server("test_server")
-    server._fetch_token_scopes_from_api = AsyncMock()
-    return server
+    return get_mcp_server("test_server")
 
 
 @pytest.fixture
@@ -27,8 +25,6 @@ class TestGitGuardianFastMCP:
     def setup_method(self):
         """Set up test fixtures."""
         self.mcp = get_mcp_server("test_server")
-        # Mock the token scopes fetching to avoid actual API calls
-        self.mcp._fetch_token_scopes_from_api = AsyncMock()
         # Set token scopes directly for testing
         self.mcp.token_scopes = ["scan", "incidents:read"]
 

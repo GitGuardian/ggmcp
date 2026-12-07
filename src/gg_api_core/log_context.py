@@ -4,9 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import logging
-import time
-from collections import OrderedDict
-from collections.abc import Awaitable, Callable, Iterable, Iterator
+from collections.abc import Iterable, Iterator
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, field
@@ -21,28 +19,14 @@ from gg_api_core.sentry_integration import is_expected_tool_failure
 __all__ = [
     "DownstreamStats",
     "classify_failure",
-    "clear_caller_identity_cache",
     "derive_caller_identity",
     "derive_client_identity",
     "record_downstream_call",
     "record_downstream_wait",
     "record_truncation",
-    "resolve_caller_identity",
     "scopes_fingerprint",
     "track_downstream_calls",
 ]
-
-# Logging-only cache. It also remembers failed lookups, which the authorization
-# cache in mcp_server must not.
-_IDENTITY_TTL_SECONDS = 300.0
-_IDENTITY_FAILURE_TTL_SECONDS = 30.0
-_IDENTITY_CACHE_MAX_ENTRIES = 512
-
-# Stdio has one process identity even when the server does not hold its token.
-_NO_TOKEN_KEY = "__no_token__"
-
-# Insertion order supports one-at-a-time eviction.
-_identity_cache: OrderedDict[str, tuple[float, dict[str, Any]]] = OrderedDict()
 
 logger = logging.getLogger(__name__)
 
@@ -78,49 +62,6 @@ def derive_caller_identity(token_info: dict[str, Any], *, api_url: str | None = 
         host = urlparse(api_url).hostname
         if host:
             identity["gg_host"] = host
-
-    return identity
-
-
-def _identity_cache_key(token: str | None) -> str:
-    """Cache key for a token. The token is hashed, never stored or logged."""
-    if token is None:
-        return _NO_TOKEN_KEY
-    return hashlib.sha256(token.encode()).hexdigest()
-
-
-def clear_caller_identity_cache(token: str | None = None, *, all_tokens: bool = False) -> None:
-    """Drop one token's cached identity, or all entries for tests."""
-    if all_tokens:
-        _identity_cache.clear()
-    else:
-        _identity_cache.pop(_identity_cache_key(token), None)
-
-
-async def resolve_caller_identity(
-    fetch_token_info: Callable[[], Awaitable[dict[str, Any]]],
-    *,
-    token: str | None,
-    api_url: str | None = None,
-) -> dict[str, Any]:
-    """Resolve cached log identity without exposing or storing the raw token."""
-    key = _identity_cache_key(token)
-
-    cached = _identity_cache.get(key)
-    if cached is not None and cached[0] > time.monotonic():
-        return cached[1]
-
-    identity: dict[str, Any]
-    try:
-        identity = derive_caller_identity(await fetch_token_info(), api_url=api_url)
-        ttl = _IDENTITY_TTL_SECONDS
-    except Exception:
-        identity = {}
-        ttl = _IDENTITY_FAILURE_TTL_SECONDS
-
-    while len(_identity_cache) >= _IDENTITY_CACHE_MAX_ENTRIES:
-        _identity_cache.popitem(last=False)
-    _identity_cache[key] = (time.monotonic() + ttl, identity)
 
     return identity
 

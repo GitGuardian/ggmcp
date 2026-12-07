@@ -18,8 +18,8 @@ from typing_extensions import override
 from gg_api_core.client import DownstreamUnauthorizedError, caused_by_downstream_401
 from gg_api_core.log_context import (
     classify_failure,
+    derive_caller_identity,
     derive_client_identity,
-    resolve_caller_identity,
     track_downstream_calls,
 )
 from gg_api_core.oauth_proxy_auth import mark_downstream_unauthorized
@@ -143,21 +143,24 @@ class RequestLoggingContextMiddleware(Middleware):
         return result
 
     async def _caller_identity(self) -> dict[str, Any]:
-        """Return caller identifiers without failing the MCP message."""
-        return await resolve_caller_identity(
-            self._mcp_server.get_token_info,
-            token=self._current_token(),
-            api_url=derive_public_api_url(get_settings().gitguardian_url),
-        )
+        """Return the caller's identifiers and the cache outcome, without failing the MCP message.
 
-    def _current_token(self) -> str | None:
-        """The bearer token for this request, used only as a cache key."""
+        A token the API rejects flags the request, so every method answers with
+        the 401 challenge, not only the ones that check scopes.
+        """
         try:
-            return self._mcp_server.get_personal_access_token()
-        except Exception:
-            # Modes that resolve the token lazily inside the client, and
-            # requests with no usable bearer token at all.
-            return None
+            caller = await self._mcp_server.get_caller()
+        except Exception as exc:
+            if caused_by_downstream_401(exc):
+                mark_downstream_unauthorized()
+                return {"caller_cache": "rejected"}
+            # No usable token, or the lookup failed with nothing cached.
+            return {"caller_cache": "error"}
+        identity = derive_caller_identity(
+            caller.token_info, api_url=derive_public_api_url(get_settings().gitguardian_url)
+        )
+        identity["caller_cache"] = caller.cache_outcome
+        return identity
 
     @override
     async def on_initialize(

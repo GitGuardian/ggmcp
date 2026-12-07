@@ -13,6 +13,7 @@ from fastmcp.exceptions import ToolError
 from fastmcp.exceptions import ValidationError as FastMCPValidationError
 from sentry_sdk.transport import Transport
 
+from gg_api_core.caller import Caller
 from gg_api_core.client import DownstreamUnauthorizedError
 from gg_api_core.logging_config import configure_logging
 from gg_api_core.mcp_server import get_mcp_server
@@ -174,8 +175,7 @@ class TestSentryCaptureOwnership:
         THEN exactly one event is produced, correlated with its tool log
         """
         mcp = get_mcp_server("Sentry ownership test")
-        mcp._fetch_token_scopes_from_api = AsyncMock(return_value=set())
-        mcp.get_token_info = AsyncMock(return_value={})
+        mcp.get_caller = AsyncMock(return_value=Caller({}, "miss"))
 
         @mcp.tool(name="failing_tool")
         async def failing_tool():
@@ -201,8 +201,7 @@ class TestSentryCaptureOwnership:
         THEN the tool's mcp.server span is marked as an error result with a failed status
         """
         mcp = get_mcp_server("Sentry span test")
-        mcp._fetch_token_scopes_from_api = AsyncMock(return_value=set())
-        mcp.get_token_info = AsyncMock(return_value={})
+        mcp.get_caller = AsyncMock(return_value=Caller({}, "miss"))
 
         @mcp.tool(name="failing_tool")
         async def failing_tool():
@@ -227,8 +226,7 @@ class TestSentryCaptureOwnership:
         THEN the tool's mcp.server span is neither flagged nor failed
         """
         mcp = get_mcp_server("Sentry span test")
-        mcp._fetch_token_scopes_from_api = AsyncMock(return_value=set())
-        mcp.get_token_info = AsyncMock(return_value={})
+        mcp.get_caller = AsyncMock(return_value=Caller({}, "miss"))
 
         @mcp.tool(name="working_tool")
         async def working_tool():
@@ -367,8 +365,7 @@ class TestExpectedToolFailures:
         THEN no Sentry error event is sent, and its span is still failed and marked expected
         """
         mcp = get_mcp_server("Sentry expected failure test")
-        mcp._fetch_token_scopes_from_api = AsyncMock(return_value=set())
-        mcp.get_token_info = AsyncMock(return_value={})
+        mcp.get_caller = AsyncMock(return_value=Caller({}, "miss"))
 
         @mcp.tool(name="refused_tool")
         async def refused_tool():
@@ -394,8 +391,7 @@ class TestExpectedToolFailures:
         """
         mcp = get_mcp_server("Sentry rejected token test")
         rejected = _caused_by(DownstreamUnauthorizedError("GitGuardian API returned 401"), _status_error(401))
-        mcp._fetch_token_scopes_from_api = AsyncMock(side_effect=rejected)
-        mcp.get_token_info = AsyncMock(side_effect=rejected)
+        mcp.get_caller = AsyncMock(side_effect=rejected)
 
         @mcp.tool(name="scoped_tool", required_scopes=["incidents:read"])
         async def scoped_tool():
@@ -420,8 +416,7 @@ class TestExpectedToolFailures:
         THEN the call is refused, no Sentry error event is sent, and its span is failed and marked expected
         """
         mcp = get_mcp_server("Sentry scope refusal test")
-        mcp._fetch_token_scopes_from_api = AsyncMock(return_value={"scan"})
-        mcp.get_token_info = AsyncMock(return_value={"scopes": ["scan"]})
+        mcp.get_caller = AsyncMock(return_value=Caller({"scopes": ["scan"]}, "miss"))
 
         @mcp.tool(name="write_tool", required_scopes=["incidents:write"])
         async def write_tool():
@@ -446,8 +441,7 @@ class TestExpectedToolFailures:
         THEN one Sentry error event is sent, and its span is failed and marked unexpected
         """
         mcp = get_mcp_server("Sentry unexpected failure test")
-        mcp._fetch_token_scopes_from_api = AsyncMock(return_value=set())
-        mcp.get_token_info = AsyncMock(return_value={})
+        mcp.get_caller = AsyncMock(return_value=Caller({}, "miss"))
 
         @mcp.tool(name="crashing_tool")
         async def crashing_tool():
