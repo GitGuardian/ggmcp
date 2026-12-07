@@ -13,12 +13,11 @@ from fastmcp.server.lifespan import ContextManagerLifespan, Lifespan, LifespanCo
 from fastmcp.tools import Tool
 from typing_extensions import override
 
-from gg_api_core.caller import CallerCache, CallerResult, report_lookup_failure, require_caller
+from gg_api_core.caller import CallerCache, CallerResult, lookup_failure, report_lookup_failure, require_caller
 from gg_api_core.caller_boundary import tool_token_info
 from gg_api_core.caller_failure import CallerFailure
-from gg_api_core.client import GitGuardianClient
+from gg_api_core.client import GitGuardianClient, SignInBackoffError
 from gg_api_core.icons import get_gitguardian_icons
-from gg_api_core.local_sign_in import LocalSignIn
 from gg_api_core.middleware import (
     DownstreamUnauthorizedMiddleware,
     RequestContextMiddleware,
@@ -191,10 +190,6 @@ class GitGuardianLocalOAuthMCP(AbstractGitGuardianFastMCP):
 
     authentication_mode = AuthenticationMode.LOCAL_OAUTH_FLOW
 
-    def __init__(self, *args: Any, **kwargs: Any) -> None:
-        super().__init__(*args, **kwargs)
-        self._sign_in = LocalSignIn()
-
     @override
     def get_personal_access_token(self) -> str | None:
         # It will be actually provided within the client by the OAuth flow, or from the filesystem storage
@@ -205,20 +200,30 @@ class GitGuardianLocalOAuthMCP(AbstractGitGuardianFastMCP):
         """Resolve the caller of the token the process signed in with.
 
         Each token is looked up with that token alone and cached under its own
-        key. When the API rejects it, a new sign-in replaces it, once for all the
-        messages that sent it, and the replacement is resolved in turn: no value,
-        failure or fallback passes from one token to the next.
+        key. When the API rejects it, the client's sign-in replaces it, once for
+        every request that sent it, tool calls included, and the replacement is
+        resolved in turn: no value, failure or fallback passes from one token to
+        the next.
         """
-        token = await self._sign_in.token()
-        if isinstance(token, CallerFailure):
-            return token
+        try:
+            client = await get_client()
+            token = await client.sign_in()
+        except Exception as exc:
+            return _sign_in_failure(exc)
         caller = await self._resolve_token(token)
         if isinstance(caller, CallerFailure) and caller.rejected:
-            replacement = await self._sign_in.replace(token, caller)
-            if isinstance(replacement, CallerFailure):
-                return replacement
+            try:
+                replacement = await client.sign_in(rejected=token)
+            except Exception as exc:
+                return _sign_in_failure(exc)
+            # A token from the environment comes back unchanged: the cache answers with its rejection.
             caller = await self._resolve_token(replacement)
         return caller
+
+
+def _sign_in_failure(exc: Exception) -> CallerFailure:
+    """The caller failure of a failed sign-in, which the sign-in reported, or of the failure its backoff replays."""
+    return lookup_failure(exc.failure if isinstance(exc, SignInBackoffError) else exc)
 
 
 class GitGuardianPATEnvMCP(AbstractGitGuardianFastMCP):

@@ -72,18 +72,14 @@ class TestGetClientSingleTenantMode:
 
     @patch("gg_api_core.client._run_oauth_flow", new_callable=AsyncMock)
     @patch("gg_api_core.client._get_stored_oauth_token")
-    @patch("gg_api_core.utils.GitGuardianClient")
-    async def test_single_tenant_triggers_oauth_when_enabled(self, mock_client_class, mock_get_stored, mock_oauth):
+    async def test_single_tenant_triggers_oauth_when_enabled(self, mock_get_stored, mock_oauth):
         """
         GIVEN no env PAT, no stored token, but ENABLE_LOCAL_OAUTH=true
         WHEN get_client is called
         THEN it triggers the OAuth flow and enables token refresh
         """
         mock_get_stored.return_value = None
-        # Mock needs to be an async function since _run_oauth_flow is now async
         mock_oauth.return_value = "oauth-token"
-        mock_client = MagicMock()
-        mock_client_class.return_value = mock_client
 
         # Reset singleton
         import gg_api_core.utils
@@ -94,11 +90,9 @@ class TestGetClientSingleTenantMode:
             result = await get_client()
 
         mock_oauth.assert_called_once()
-        mock_client_class.assert_called_once()
-        call_kwargs = mock_client_class.call_args.kwargs
-        assert call_kwargs["personal_access_token"] == "oauth-token"
-        assert call_kwargs["allow_token_refresh"] is True  # Token refresh enabled for single-tenant
-        assert result == mock_client
+        assert result.token == "oauth-token"
+        assert result._allow_token_refresh is True  # Token refresh enabled for single-tenant
+        gg_api_core.utils._client_singleton = None
 
     @patch("gg_api_core.client._get_stored_oauth_token")
     async def test_single_tenant_raises_when_no_token_source(self, mock_get_stored):

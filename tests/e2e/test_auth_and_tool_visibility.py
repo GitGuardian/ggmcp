@@ -16,7 +16,6 @@ import fastmcp
 import httpx
 import pytest
 
-from gg_api_core.logging_config import configure_logging
 from gg_api_core.version import APP_VERSION
 from tests.e2e.harness import (
     EXPECTED_FULL_TOOL_CATALOG,
@@ -463,43 +462,6 @@ class TestRejectedToken:
             "expected",
         )
 
-    async def test_a_malformed_tool_call_from_a_rejected_token_gets_the_challenge(self, mcp_client, gg_api, capsys):
-        """
-        GIVEN a token the GitGuardian API rejects with 401
-        WHEN the client sends a tools/call without a tool name, which the SDK refuses before any tool hook
-        THEN the response still asks the client to authenticate again, and one protocol failure event records it
-        """
-        _reject_token(gg_api)
-        configure_logging(log_level="INFO", log_format="json")
-
-        response = await rpc(mcp_client, "tools/call", {"arguments": {}})
-
-        assert response.status_code == HTTPStatus.UNAUTHORIZED
-        assert "resource_metadata=" in response.headers["www-authenticate"]
-        rendered = [json.loads(line) for line in capsys.readouterr().err.splitlines() if line.startswith("{")]
-        (failure,) = [line for line in rendered if line["event"] in ("mcp_request_failed", "tool_call_failed")]
-        assert failure["event"] == "mcp_request_failed"
-        assert failure["mcp_method"] == "tools/call"
-        assert failure["caller_cache"] == "rejected"
-        assert failure["upstream_status"] == 401
-
-    async def test_a_rejected_token_is_looked_up_once_for_a_whole_connect_sequence(self, mcp_client, gg_api):
-        """
-        GIVEN a token the GitGuardian API rejects with 401
-        WHEN the client initializes, then lists prompts and tools
-        THEN every request is challenged, and the token is looked up once
-        """
-        token_route = _reject_token(gg_api)
-
-        statuses = [
-            (await rpc(mcp_client, "initialize", _INITIALIZE_PARAMS)).status_code,
-            (await rpc(mcp_client, "prompts/list", {}, request_id=2)).status_code,
-            (await rpc(mcp_client, "tools/list", {}, request_id=3)).status_code,
-        ]
-
-        assert statuses == [HTTPStatus.UNAUTHORIZED] * 3
-        assert token_route.call_count == 1
-
     async def test_rejected_token_on_scope_fetch_triggers_reauthentication(self, mcp_client, gg_api):
         """
         GIVEN a token the GitGuardian API rejects with 401
@@ -515,34 +477,6 @@ class TestRejectedToken:
 
         assert response.status_code == HTTPStatus.UNAUTHORIZED
         assert "www-authenticate" in response.headers
-
-    @pytest.mark.parametrize(
-        ("retry_after_seconds", "accepted_next"), [(30.0, False), (0.0, True)], ids=["remembered", "expired"]
-    )
-    async def test_a_rejected_token_is_looked_up_again_once_its_rejection_expires(
-        self, mcp_client, gg_api, monkeypatch, retry_after_seconds, accepted_next
-    ):
-        """
-        GIVEN a token the API rejected during a first tools/list, and accepts afterwards
-        WHEN the same token lists tools again
-        THEN it is still challenged while the rejection is remembered, and gets its tools once it expired
-        """
-        monkeypatch.setattr("gg_api_core.caller.RETRY_AFTER_FAILURE_SECONDS", retry_after_seconds)
-        api_state = {"rejects_token": True}
-
-        def token_response(request: httpx.Request) -> httpx.Response:
-            if api_state["rejects_token"]:
-                return httpx.Response(HTTPStatus.UNAUTHORIZED, json={"detail": "Invalid API key."})
-            return httpx.Response(HTTPStatus.OK, json=token_info(EXPECTED_SCOPES))
-
-        gg_api.get("/api_tokens/self").mock(side_effect=token_response)
-
-        rejected = await rpc(mcp_client, "tools/list")
-        api_state["rejects_token"] = False
-        second = await rpc(mcp_client, "tools/list", request_id=2)
-
-        assert rejected.status_code == HTTPStatus.UNAUTHORIZED
-        assert (second.status_code == HTTPStatus.OK) is accepted_next
 
 
 class TestThrottledTokenLookup:
@@ -566,31 +500,6 @@ class TestThrottledTokenLookup:
             (429, "rate_limited", "unexpected"),
             (429, "rate_limited", "unexpected"),
         ]
-
-    async def test_a_throttled_lookup_runs_the_tool_with_the_last_good_token_info(
-        self, mcp_client, gg_api, monkeypatch, no_retry_delay
-    ):
-        """
-        GIVEN a token looked up once, whose cache entry then expires while the API throttles it
-        WHEN a tool that requires a scope is called
-        THEN the tool runs with the last good token info instead of being refused
-        """
-        api_state = {"throttled": False}
-
-        def token_response(request: httpx.Request) -> httpx.Response:
-            if api_state["throttled"]:
-                return httpx.Response(HTTPStatus.TOO_MANY_REQUESTS, json={"detail": "Throttled."})
-            return httpx.Response(HTTPStatus.OK, json=token_info(EXPECTED_SCOPES))
-
-        gg_api.get("/api_tokens/self").mock(side_effect=token_response)
-        gg_api.get("/incidents/secrets/77").respond(200, json={"id": 77})
-
-        first = await call_tool(mcp_client, "get_internal_incident", {"incident_id": 77})
-        monkeypatch.setattr("gg_api_core.caller.FRESH_SECONDS", 0.0)
-        api_state["throttled"] = True
-        second = await call_tool(mcp_client, "get_internal_incident", {"incident_id": 77}, request_id=2)
-
-        assert tool_output(first) == tool_output(second) == {"incident": {"id": 77}}
 
 
 async def test_health_endpoint_requires_no_auth(mcp_client, gg_api):

@@ -13,6 +13,7 @@ from uuid import UUID
 import httpx
 from pydantic import TypeAdapter, ValidationError
 
+from gg_api_core.caller import RETRY_AFTER_FAILURE_SECONDS, lookup_failure, report_lookup_failure
 from gg_api_core.downstream_errors import DownstreamError, DownstreamStatus
 from gg_api_core.log_context import record_downstream_call, record_downstream_wait, record_truncation
 from gg_api_core.redirects import MAX_REDIRECTS, request_following_same_origin
@@ -430,12 +431,20 @@ def _serialize_enum_filter(value: Any) -> str:
     return str(value)
 
 
+class SignInBackoffError(RuntimeError):
+    """A sign-in failed less than the retry delay ago, so no new sign-in was attempted."""
+
+    def __init__(self, failure: Exception) -> None:
+        super().__init__(str(failure))
+        self.failure = failure
+
+
 class GitGuardianClient:
     """Client for interacting with the GitGuardian API.
 
-    This client expects a PAT to be provided. Token acquisition (from env vars,
-    stored OAuth tokens, or interactive OAuth flow) must be handled by the caller
-    before this client is instantiated.
+    This client sends the PAT it is given. The single-tenant client from
+    get_client() starts without one: sign_in acquires it (from env vars, stored
+    OAuth tokens, or interactive OAuth flow) and replaces it when it is rejected.
     """
 
     DEFAULT_USER_AGENT = DEFAULT_USER_AGENT
@@ -467,28 +476,46 @@ class GitGuardianClient:
         self._allow_token_refresh = allow_token_refresh
         self._user_agent = user_agent
         self._token_info: Any | None = None
+        # Single-tenant sign-in: one at a time, and none for a while after one fails.
+        self._sign_in_lock = asyncio.Lock()
+        self._sign_in_failure: Exception | None = None
+        self._sign_in_retry_at = 0.0
+        self._clock = time.monotonic
 
     @property
     def token(self) -> str | None:
         """The token the client sends, or None once it cleared a token the API rejected."""
         return self._oauth_token
 
-    async def sign_in_again(self, rejected: str | None) -> str:
-        """Return a token to send instead of ``rejected``: the client's own, or a new sign-in.
+    async def sign_in(self, rejected: str | None = None) -> str:
+        """Return the token to send instead of ``rejected``, signing in when there is none or it was rejected.
 
-        The client's token is returned as is unless it is the rejected one, so a
-        token already replaced is not replaced again. A rejected token is cleared
-        from memory and storage, and with no token left the single-tenant sign-in
-        runs again. Raises when the sign-in fails.
+        The one way a single-tenant client gets or replaces its token, shared by
+        tool calls and caller lookups. Sign-ins run one at a time, so a token
+        another request already replaced is not replaced again. A rejected token
+        is cleared from memory and storage first. A failed sign-in is reported
+        once, here, and every sign-in until the retry delay ends raises
+        SignInBackoffError instead of trying again.
         """
-        if self._oauth_token is not None and self._oauth_token != rejected:
-            return self._oauth_token
-        if self._oauth_token is not None:
-            self.clear_invalid_token_from_storage()
-        token = await acquire_single_tenant_token(dashboard_url=self.dashboard_url, public_api_url=self.public_api_url)
-        self._oauth_token = token
-        self._token_info = None
-        return token
+        async with self._sign_in_lock:
+            if self._oauth_token is not None and self._oauth_token != rejected:
+                return self._oauth_token
+            if self._sign_in_failure is not None and self._clock() < self._sign_in_retry_at:
+                raise SignInBackoffError(self._sign_in_failure)
+            if self._oauth_token is not None:
+                self.clear_invalid_token_from_storage()
+            try:
+                token = await acquire_single_tenant_token(
+                    dashboard_url=self.dashboard_url, public_api_url=self.public_api_url
+                )
+            except Exception as exc:
+                self._sign_in_failure, self._sign_in_retry_at = exc, self._clock() + RETRY_AFTER_FAILURE_SECONDS
+                if not (failure := lookup_failure(exc)).client_fault:
+                    report_lookup_failure(exc, failure)
+                raise
+            self._sign_in_failure = None
+            self._oauth_token = token
+            return token
 
     def _base_headers(self, *, privacy_mode: bool = True) -> dict[str, str]:
         """Build request-local headers, keeping privacy enabled by default."""
@@ -592,33 +619,6 @@ class GitGuardianClient:
         except Exception as e:
             logger.warning(f"Could not clean up token storage: {str(e)}")
 
-    async def _refresh_token(self) -> bool:
-        """Attempt to refresh the token.
-
-        This enables self-healing when the current token is invalid or expired.
-        Uses acquire_single_tenant_token() to get a fresh token.
-
-        Returns:
-            True if token was successfully refreshed, False otherwise
-        """
-        if not self._allow_token_refresh:
-            return False
-
-        logger.info("Attempting to refresh token...")
-
-        try:
-            new_token = await acquire_single_tenant_token(
-                dashboard_url=self.dashboard_url,
-                public_api_url=self.public_api_url,
-            )
-            self._oauth_token = new_token
-            self._token_info = None
-            logger.info("Token refreshed successfully")
-            return True
-        except RuntimeError as e:
-            logger.warning(f"Could not refresh token: {e}")
-            return False
-
     async def _request(
         self,
         method: str,
@@ -654,6 +654,7 @@ class GitGuardianClient:
 
         extra_headers = kwargs.pop("headers", {})
         headers = {**self._base_headers(privacy_mode=privacy_mode), **extra_headers}
+        sent_token = self._oauth_token
 
         max_retries = 3
         retry_count = 0
@@ -727,9 +728,9 @@ class GitGuardianClient:
 
             except httpx.HTTPStatusError as e:
                 # Special handling for 401 errors - token might be invalid/expired
-                if e.response.status_code == 401 and self._oauth_token is not None:
-                    # In single-tenant mode with token refresh enabled,
-                    # attempt to clear the invalid token and acquire a new one.
+                if e.response.status_code == 401 and sent_token is not None:
+                    # In single-tenant mode with token refresh enabled, replace the
+                    # rejected token through sign_in, which caller lookups share.
                     # In multi-tenant mode (_allow_token_refresh=False), each request
                     # has its own token from the Authorization header — there is no
                     # shared storage to clear and no refresh flow to trigger.
@@ -738,17 +739,17 @@ class GitGuardianClient:
                             error_response = e.response.json()
                             if error_response.get("detail") == "Invalid API key.":
                                 logger.info("Detected invalid token, attempting to refresh...")
-
-                                # Clear the invalid token from storage
-                                self.clear_invalid_token_from_storage()
-
-                                # Try to refresh the token and retry (only once)
-                                if retry_count == 0 and await self._refresh_token():
-                                    logger.info("Token refreshed, retrying request...")
-                                    # The retry must carry the new token, not the rejected one.
-                                    headers = {**self._base_headers(privacy_mode=privacy_mode), **extra_headers}
-                                    retry_count += 1
-                                    continue
+                                # Retry only once, with the token that replaced the rejected one.
+                                if retry_count == 0:
+                                    try:
+                                        sent_token = await self.sign_in(rejected=sent_token)
+                                    except Exception as sign_in_error:
+                                        logger.warning(f"Could not refresh token, request will fail: {sign_in_error}")
+                                    else:
+                                        logger.info("Token refreshed, retrying request...")
+                                        headers = {**self._base_headers(privacy_mode=privacy_mode), **extra_headers}
+                                        retry_count += 1
+                                        continue
                                 else:
                                     logger.warning("Could not refresh token, request will fail")
                         except (json.JSONDecodeError, AttributeError):

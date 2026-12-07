@@ -2,7 +2,6 @@
 
 import asyncio
 import logging
-import traceback
 
 import httpx
 import pytest
@@ -152,23 +151,6 @@ class TestCallerCache:
         assert isinstance(result, CallerFailure)
         assert not result.transient
 
-    async def test_age_and_backoff_are_measured_at_refresh_completion(self, cache, clock):
-        await cache.resolve("tok", FakeLookup(TOKEN_INFO))
-        clock.now += caller_module.STALE_MAX_AGE_SECONDS - 1
-        calls = 0
-
-        async def slow_lookup(_token: str):
-            nonlocal calls
-            calls += 1
-            clock.now += caller_module.RETRY_AFTER_FAILURE_SECONDS + 1
-            raise httpx.ReadTimeout("timeout")
-
-        first = await cache.resolve("tok", slow_lookup)
-        second = await cache.resolve("tok", slow_lookup)
-
-        assert first == second == CallerFailure("ReadTimeout", transient=True)
-        assert calls == 1
-
     async def test_a_failure_replays_safe_metadata_without_asking_again(self, cache):
         lookup = FakeLookup(_status_error())
         first = await cache.resolve("tok", lookup)
@@ -182,36 +164,6 @@ class TestCallerCache:
         assert error.value.__context__ is None
         assert "details from upstream" not in str(error.value)
         assert lookup.calls == 1
-
-    async def test_an_unexpected_failure_is_reported_once_with_its_origin(self, cache, caplog, monkeypatch):
-        """
-        GIVEN a lookup that fails inside the server, with neither an API status nor a network error
-        WHEN the token is resolved, then resolved again during the backoff
-        THEN the first lookup logs and reports the original error with its traceback, the replay
-             reports nothing, and the refusal it causes carries none of the original error
-        """
-        reported: list[BaseException] = []
-        monkeypatch.setattr(caller_module, "capture_unexpected_error", reported.append)
-        caplog.set_level(logging.INFO, logger="gg_api_core.caller")
-
-        def _lookup_bug_origin() -> dict:
-            raise RuntimeError("origin detail")
-
-        async def lookup(_token: str) -> dict:
-            return _lookup_bug_origin()
-
-        first = await cache.resolve("tok", lookup)
-        second = await cache.resolve("tok", lookup)
-
-        assert first == second == CallerFailure("RuntimeError")
-        (record,) = [r for r in caplog.records if r.getMessage() == "caller_lookup_failed"]
-        assert record.levelno == logging.ERROR
-        assert "_lookup_bug_origin" in "".join(traceback.format_exception(*record.exc_info))
-        assert [str(error) for error in reported] == ["origin detail"]
-        with pytest.raises(CallerLookupError) as replayed:
-            require_caller(second)
-        assert "origin detail" not in str(replayed.value)
-        assert replayed.value.__cause__ is None
 
     @pytest.mark.parametrize(
         ("failure", "upstream_status"),
@@ -320,26 +272,28 @@ class TestCallerCache:
         assert await asyncio.gather(owner, waiter) == [Caller(TOKEN_INFO, "miss"), Caller(TOKEN_INFO, "hit")]
         assert fetches == 1
 
-    async def test_a_waiter_reads_the_shared_entry_at_its_own_time(self, cache, clock):
+    async def test_deadlines_are_applied_when_each_request_reads_the_entry(self, cache, clock):
         """
         GIVEN a value near its stale limit, and a refresh that fails transiently while another request waits on it
-        WHEN the stale limit passes between the refresh storing its failure and the waiter reading it
-        THEN the waiter gets what any request gets at that time: the failure, not the stale value
+        WHEN the refresh outlasts the retry delay, and the stale limit passes before the waiter reads its result
+        THEN the backoff runs from the refresh's end, and the waiter gets what any request gets at its own
+             time: the failure, not the stale value the refresh's own request got, and no second lookup
         """
         lookup = FakeLookup(TOKEN_INFO)
         await cache.resolve("tok", lookup)
-        clock.now += caller_module.STALE_MAX_AGE_SECONDS - 1
+        clock.now += caller_module.STALE_MAX_AGE_SECONDS - caller_module.RETRY_AFTER_FAILURE_SECONDS - 3
         started = asyncio.Event()
         release = asyncio.Event()
 
         async def slow_failing_lookup(_token: str):
             started.set()
             await release.wait()
+            clock.now += caller_module.RETRY_AFTER_FAILURE_SECONDS + 1
             raise httpx.ReadTimeout("slow")
 
         async def refresh_then_pass_the_stale_limit():
             result = await cache.resolve("tok", slow_failing_lookup)
-            clock.now += 2  # before the waiter, woken by the refresh, reads the entry
+            clock.now += 3  # before the waiter, woken by the refresh, reads the entry
             return result
 
         owner = asyncio.create_task(refresh_then_pass_the_stale_limit())

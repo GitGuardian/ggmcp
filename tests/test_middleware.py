@@ -482,32 +482,21 @@ class TestRequestContextMiddleware:
 class TestScopeFilteringNeedsTheBoundCaller:
     """The scope hooks read the caller RequestContextMiddleware bound; they never look one up."""
 
-    async def test_the_rejection_check_without_a_bound_caller_fails_loudly(self):
-        server = FakeServer()
-        handler = AsyncMock()
-
-        with pytest.raises(RuntimeError, match="RequestContextMiddleware must run first"):
-            await ScopeFilteringMiddleware(server).on_message(_message_ctx(method="tools/list"), handler)
-
-        handler.assert_not_called()
-        assert server.token_info_calls == 0
-
-    async def test_the_tool_list_without_a_bound_caller_fails_loudly(self):
-        server = FakeServer()
-        server._tool_scopes = {}
-
-        with pytest.raises(RuntimeError, match="RequestContextMiddleware must run first"):
-            await ScopeFilteringMiddleware(server).on_list_tools(_message_ctx(method="tools/list"), AsyncMock())
-
-        assert server.token_info_calls == 0
-
-    async def test_a_tool_call_without_a_bound_caller_fails_loudly(self):
+    @pytest.mark.parametrize(
+        ("hook", "make_ctx"),
+        [
+            pytest.param("on_message", lambda: _message_ctx(method="tools/list"), id="rejection-check"),
+            pytest.param("on_list_tools", lambda: _message_ctx(method="tools/list"), id="tool-list"),
+            pytest.param("on_call_tool", lambda: _ctx("scoped_tool"), id="tool-call"),
+        ],
+    )
+    async def test_a_scope_check_without_a_bound_caller_fails_loudly(self, hook, make_ctx):
         server = FakeServer()
         server._tool_scopes = {"scoped_tool": {"scan"}}
         handler = AsyncMock()
 
         with pytest.raises(RuntimeError, match="RequestContextMiddleware must run first"):
-            await ScopeFilteringMiddleware(server).on_call_tool(_ctx("scoped_tool"), handler)
+            await getattr(ScopeFilteringMiddleware(server), hook)(make_ctx(), handler)
 
         handler.assert_not_called()
         assert server.token_info_calls == 0

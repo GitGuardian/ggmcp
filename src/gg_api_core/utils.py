@@ -3,7 +3,7 @@ import logging
 from fastmcp.exceptions import ValidationError
 from fastmcp.server.dependencies import get_http_headers
 
-from .client import GitGuardianClient, acquire_single_tenant_token
+from .client import GitGuardianClient
 from .settings import get_settings
 
 # Setup logger
@@ -65,22 +65,12 @@ async def get_client(personal_access_token: str | None = None, user_agent: str |
 
     # 3. Single-tenant mode (DEFAULT) - use singleton pattern to cache the PAT
     global _client_singleton
-    if _client_singleton is not None:
-        return _client_singleton
-
-    # Acquire token for single-tenant mode
-    token = await acquire_single_tenant_token()
-    # Enable token refresh for self-healing on 401 errors
-    _client_singleton = GitGuardianClient(
-        personal_access_token=token,
-        allow_token_refresh=True,
-        user_agent=user_agent,
-    )
-    return _client_singleton
-
-
-def single_tenant_client() -> GitGuardianClient | None:
-    """The single-tenant client, if a sign-in created it, without signing in."""
+    if _client_singleton is None:
+        # Enable token refresh for self-healing on 401 errors
+        _client_singleton = GitGuardianClient(allow_token_refresh=True, user_agent=user_agent)
+    if _client_singleton.token is None:
+        # Through sign_in, so the first sign-in is shared and backs off when it fails.
+        await _client_singleton.sign_in()
     return _client_singleton
 
 
