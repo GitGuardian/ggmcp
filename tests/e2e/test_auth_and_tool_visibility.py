@@ -16,6 +16,7 @@ import fastmcp
 import httpx
 import pytest
 
+from gg_api_core.logging_config import configure_logging
 from gg_api_core.version import APP_VERSION
 from tests.e2e.harness import (
     EXPECTED_FULL_TOOL_CATALOG,
@@ -462,18 +463,25 @@ class TestRejectedToken:
             "expected",
         )
 
-    async def test_a_malformed_tool_call_from_a_rejected_token_gets_the_challenge(self, mcp_client, gg_api):
+    async def test_a_malformed_tool_call_from_a_rejected_token_gets_the_challenge(self, mcp_client, gg_api, capsys):
         """
         GIVEN a token the GitGuardian API rejects with 401
         WHEN the client sends a tools/call without a tool name, which the SDK refuses before any tool hook
-        THEN the response still asks the client to authenticate again
+        THEN the response still asks the client to authenticate again, and one protocol failure event records it
         """
         _reject_token(gg_api)
+        configure_logging(log_level="INFO", log_format="json")
 
         response = await rpc(mcp_client, "tools/call", {"arguments": {}})
 
         assert response.status_code == HTTPStatus.UNAUTHORIZED
         assert "resource_metadata=" in response.headers["www-authenticate"]
+        rendered = [json.loads(line) for line in capsys.readouterr().err.splitlines() if line.startswith("{")]
+        (failure,) = [line for line in rendered if line["event"] in ("mcp_request_failed", "tool_call_failed")]
+        assert failure["event"] == "mcp_request_failed"
+        assert failure["mcp_method"] == "tools/call"
+        assert failure["caller_cache"] == "rejected"
+        assert failure["upstream_status"] == 401
 
     async def test_a_rejected_token_is_looked_up_once_for_a_whole_connect_sequence(self, mcp_client, gg_api):
         """
@@ -596,3 +604,56 @@ async def test_health_endpoint_requires_no_auth(mcp_client, gg_api):
     assert response.status_code == 200
     assert response.text == "OK"
     assert not gg_api.calls
+
+
+_LIST_TOOLS_ERAS = [
+    pytest.param({}, {}, id="legacy"),
+    pytest.param(
+        {"_meta": _SESSIONLESS_META},
+        {"MCP-Protocol-Version": "2026-07-28", "Mcp-Method": "tools/list"},
+        id="sessionless",
+    ),
+]
+
+
+@pytest.fixture
+def every_log_record(monkeypatch):
+    """Every record any logger handles, whatever its handlers or propagation."""
+    records: list[logging.LogRecord] = []
+    handle = logging.Logger.handle
+
+    def recording_handle(self, record):
+        records.append(record)
+        return handle(self, record)
+
+    monkeypatch.setattr(logging.Logger, "handle", recording_handle)
+    return records
+
+
+class TestLookupDefectReplays:
+    @pytest.mark.parametrize(("list_params", "list_headers"), _LIST_TOOLS_ERAS)
+    async def test_a_lookup_defect_logs_one_traceback_however_many_requests_replay_it(
+        self, mcp_client, gg_api, every_log_record, list_params, list_headers
+    ):
+        """
+        GIVEN a token lookup that fails inside the server: the API answers with something that is not token info
+        WHEN tools/list and a tool that reads the token info each run twice during the backoff
+        THEN tools/list gets a protocol error naming the failure, each tool call fails naming its tool,
+             and of every log record, only the lookup's own carries a traceback
+        """
+        token_route = gg_api.get("/api_tokens/self").respond(200, json=["not token info"])
+        failure = "The caller lookup failed (ValueError)."
+
+        for request_id in (1, 2):
+            response = await rpc(
+                mcp_client, "tools/list", list_params, request_id, headers={**mcp_headers(), **list_headers}
+            )
+            assert response.json()["error"] == {"code": -32603, "message": failure}
+        for request_id in (3, 4):
+            result = await call_tool(mcp_client, "get_my_identity", request_id=request_id)
+            assert result["isError"] is True
+            assert tool_error_text(result) == f"Error calling tool 'get_my_identity': {failure}"
+
+        assert token_route.call_count == 1
+        tracebacks = [record for record in every_log_record if record.exc_info]
+        assert [record.getMessage() for record in tracebacks] == ["caller_lookup_failed"]

@@ -96,6 +96,17 @@ class _Backoff:
         return self.failure
 
 
+def _serve(entry: _Value | _Backoff, now: float) -> CallerResult | None:
+    """Answer a request from a stored entry at its own time, or None when the entry needs a refresh.
+
+    The one place the cache deadlines are applied, for requests that read the
+    cache and for requests that waited on another request's refresh alike.
+    """
+    if isinstance(entry, _Value):
+        return Caller(entry.token_info, "hit") if now - entry.fetched_at < FRESH_SECONDS else None
+    return entry.result(now) if now < entry.retry_at else None
+
+
 class CallerCache:
     """Cache token info under hashed keys and coalesce concurrent refreshes per key.
 
@@ -107,39 +118,38 @@ class CallerCache:
     def __init__(self, clock: Callable[[], float] = time.monotonic) -> None:
         self._clock = clock
         self._entries: OrderedDict[str, _Value | _Backoff] = OrderedDict()
-        self._pending: dict[str, asyncio.Future[CallerResult | None]] = {}
+        self._pending: dict[str, asyncio.Future[_Value | _Backoff | None]] = {}
 
     async def resolve(self, token: str | None, fetch: TokenLookup) -> CallerResult:
         """Return token info or a failure; None as a token identifies local OAuth."""
         key = _PROCESS_KEY if token is None else hashlib.sha256(token.encode()).hexdigest()
         while (pending := self._pending.get(key)) is not None:
-            # A cancelled waiter leaves the owner and other waiters alone. If
-            # the owner is cancelled, a waiter can take over the refresh.
+            # A refresh is in flight: wait for the entry it stores, then read it
+            # at this request's time, like any other read. A cancelled waiter
+            # leaves the owner and other waiters alone. If the owner is
+            # cancelled, or the entry has already expired, a waiter refreshes.
             shared = await asyncio.shield(pending)
-            if isinstance(shared, Caller) and shared.cache_outcome == "miss":
-                return Caller(shared.token_info, "hit")
-            if shared is not None:
-                return shared
+            if shared is not None and (served := _serve(shared, self._clock())) is not None:
+                return served
 
-        now = self._clock()
         entry = self._entries.get(key)
-        if isinstance(entry, _Value) and now - entry.fetched_at < FRESH_SECONDS:
-            return Caller(entry.token_info, "hit")
-        if isinstance(entry, _Backoff) and now < entry.retry_at:
-            return entry.result(now)
+        if entry is not None and (served := _serve(entry, self._clock())) is not None:
+            return served
 
         pending = asyncio.get_running_loop().create_future()
         self._pending[key] = pending
-        result = None
+        stored = None
         try:
             previous = entry.previous if isinstance(entry, _Backoff) else entry
-            result = await self._refresh(key, previous, fetch)
-            return result
+            stored = await self._refresh(key, previous, fetch)
         finally:
             del self._pending[key]
-            pending.set_result(result)
+            pending.set_result(stored)
+        if isinstance(stored, _Value):
+            return Caller(stored.token_info, "miss")
+        return stored.result(self._clock())
 
-    async def _refresh(self, key: str, previous: _Value | None, fetch: TokenLookup) -> CallerResult:
+    async def _refresh(self, key: str, previous: _Value | None, fetch: TokenLookup) -> _Value | _Backoff:
         try:
             token_info = await fetch()
             scopes = token_info.get("scopes") if isinstance(token_info, dict) else None
@@ -155,10 +165,11 @@ class CallerCache:
                 failure = replace(failure, reported=True)
             backoff = _Backoff(failure, now + RETRY_AFTER_FAILURE_SECONDS, previous if failure.transient else None)
             self._store(key, backoff)
-            return backoff.result(now)
+            return backoff
 
-        self._store(key, _Value(token_info, self._clock()))
-        return Caller(token_info, "miss")
+        value = _Value(token_info, self._clock())
+        self._store(key, value)
+        return value
 
     def _store(self, key: str, entry: _Value | _Backoff) -> None:
         self._entries[key] = entry

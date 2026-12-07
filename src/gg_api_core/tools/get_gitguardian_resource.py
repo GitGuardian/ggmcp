@@ -10,7 +10,7 @@ from fastmcp.exceptions import ToolError
 from pydantic import BaseModel, Field, model_validator
 from pydantic_core import PydanticCustomError
 
-from gg_api_core.caller import request_token_info
+from gg_api_core.caller_boundary import tool_token_info
 from gg_api_core.client import DownstreamUnauthorizedError, GitGuardianClient
 from gg_api_core.settings import get_settings
 from gg_api_core.urls import derive_public_api_url
@@ -155,7 +155,7 @@ def _parse_resource_url(url: str) -> tuple[ResourceType, int, int | None, str]:
 
 async def _token_workspace_id(client: GitGuardianClient) -> int | None:
     """Read the workspace from the caller snapshot shared with the scope check."""
-    token_info = await request_token_info(client.get_current_token_info)
+    token_info = await tool_token_info(client.get_current_token_info)
     workspace_id = token_info.get("workspace_id")
     return int(workspace_id) if workspace_id is not None else None
 

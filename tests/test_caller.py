@@ -255,6 +255,39 @@ class TestCallerCache:
         assert await asyncio.gather(owner, waiter) == [Caller(TOKEN_INFO, "miss"), Caller(TOKEN_INFO, "hit")]
         assert fetches == 1
 
+    async def test_a_waiter_reads_the_shared_entry_at_its_own_time(self, cache, clock):
+        """
+        GIVEN a value near its stale limit, and a refresh that fails transiently while another request waits on it
+        WHEN the stale limit passes between the refresh storing its failure and the waiter reading it
+        THEN the waiter gets what any request gets at that time: the failure, not the stale value
+        """
+        lookup = FakeLookup(TOKEN_INFO)
+        await cache.resolve("tok", lookup)
+        clock.now += caller_module.STALE_MAX_AGE_SECONDS - 1
+        started = asyncio.Event()
+        release = asyncio.Event()
+
+        async def slow_failing_lookup():
+            started.set()
+            await release.wait()
+            raise httpx.ReadTimeout("slow")
+
+        async def refresh_then_pass_the_stale_limit():
+            result = await cache.resolve("tok", slow_failing_lookup)
+            clock.now += 2  # before the waiter, woken by the refresh, reads the entry
+            return result
+
+        owner = asyncio.create_task(refresh_then_pass_the_stale_limit())
+        await started.wait()
+        waiter = asyncio.create_task(cache.resolve("tok", lookup))
+        await asyncio.sleep(0)
+        release.set()
+
+        owner_result, waiter_result = await asyncio.gather(owner, waiter)
+        assert owner_result == Caller(TOKEN_INFO, "stale")
+        assert waiter_result == await cache.resolve("tok", lookup) == CallerFailure("ReadTimeout", transient=True)
+        assert lookup.calls == 1
+
     async def test_waiter_takes_over_when_refresh_owner_is_cancelled(self, cache):
         started = asyncio.Event()
         waiter_started = asyncio.Event()

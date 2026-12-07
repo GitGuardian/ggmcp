@@ -9,7 +9,16 @@ import pytest
 import structlog
 from fastmcp import Client
 from fastmcp.tools import ToolResult
-from mcp.types import ClientCapabilities, Implementation, InitializeRequestParams, TextContent
+from mcp.shared.exceptions import MCPError
+from mcp.types import (
+    INTERNAL_ERROR,
+    INVALID_PARAMS,
+    CallToolRequestParams,
+    ClientCapabilities,
+    Implementation,
+    InitializeRequestParams,
+    TextContent,
+)
 
 from gg_api_core.caller import Caller, current_caller
 from gg_api_core.caller_failure import CallerFailure, CallerLookupError
@@ -332,8 +341,12 @@ class TestRequestContextMiddleware:
         async def authorize(ctx):
             return await auth.on_message(ctx, lambda inner: gate.on_message(inner, handler))
 
-        with pytest.raises(CallerLookupError):
+        with pytest.raises(MCPError) as refused:
             await _handle(server, _message_ctx(method="initialize"), authorize)
+
+        assert isinstance(refused.value.__cause__, CallerLookupError)
+        assert refused.value.code == INTERNAL_ERROR
+        assert refused.value.message == str(refused.value.__cause__)
 
         handler.assert_not_called()
         assert flags == [True]
@@ -345,7 +358,7 @@ class TestRequestContextMiddleware:
     @pytest.mark.parametrize("method", ["tools/call", "tools/list", "initialize", "prompts/get"])
     async def test_every_request_but_ping_is_bound_to_one_caller_whether_or_not_it_is_logged(self, caplog, method):
         """
-        GIVEN any request other than ping, including tools/call, which RequestLoggingMiddleware does not log
+        GIVEN any request other than ping, including a parsed tools/call, which RequestLoggingMiddleware does not log
         WHEN the message is handled
         THEN the caller is looked up once and bound for the handlers, whatever the logging middleware records
         """
@@ -357,12 +370,32 @@ class TestRequestContextMiddleware:
 
         server = FakeServer()
         with caplog.at_level(logging.INFO, logger="gg_api_core.middleware"):
-            await _handle(server, _message_ctx(method=method), call_next)
+            message = CallToolRequestParams(name="ping_tool", arguments={}) if method == "tools/call" else None
+            await _handle(server, _message_ctx(message=message, method=method), call_next)
 
         assert bound == [server.caller]
         assert server.token_info_calls == 1
         logged = [r.mcp_method for r in caplog.records if r.getMessage() == "mcp_request"]
         assert logged == ([] if method == "tools/call" else [method])
+
+    async def test_a_tool_call_the_sdk_could_not_parse_gets_a_protocol_failure_event(self, caplog):
+        """
+        GIVEN a tools/call whose parameters the SDK rejected, so the tool hooks never run
+        WHEN it fails
+        THEN one mcp_request_failed event records it, with the caller's cache outcome
+        """
+        invalid = MCPError(INVALID_PARAMS, "Invalid request parameters")
+
+        async def call_next(ctx):
+            raise invalid
+
+        with caplog.at_level(logging.INFO, logger="gg_api_core.middleware"):
+            with pytest.raises(MCPError):
+                await _handle(FakeServer(), _message_ctx(message={"arguments": {}}, method="tools/call"), call_next)
+
+        (failure,) = [r for r in caplog.records if r.getMessage().startswith("mcp_request")]
+        assert failure.getMessage() == "mcp_request_failed"
+        assert failure.mcp_method == "tools/call"
 
     async def test_binds_the_client_a_request_declares(self):
         """

@@ -50,6 +50,11 @@ def build_request_headers(user_agent: str | None = None) -> dict[str, str]:
     return headers
 
 
+def current_tool() -> str | None:
+    """The tool the current call runs, if any."""
+    return _current_tool.get()
+
+
 @contextmanager
 def track_tool_call(name: str) -> Generator[None, None, None]:
     """Keep tool attribution isolated to this call and reset it on every exit."""

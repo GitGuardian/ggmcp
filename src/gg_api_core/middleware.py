@@ -16,6 +16,7 @@ from fastmcp.tools import Tool, ToolResult
 from typing_extensions import override
 
 from gg_api_core.caller import Caller, CallerResult, bind_caller, current_caller, require_caller
+from gg_api_core.caller_boundary import protocol_error
 from gg_api_core.caller_failure import CallerFailure, CallerLookupError
 from gg_api_core.downstream_errors import find_downstream_rejection
 from gg_api_core.log_context import (
@@ -95,6 +96,17 @@ def _carries_caller(context: MiddlewareContext[Any]) -> bool:
     return context.type == "request" and context.method != _PING_METHOD
 
 
+def _parsed_tool_call(context: MiddlewareContext[Any]) -> str | None:
+    """The tool a tools/call names, when the SDK parsed its parameters; None for any other message.
+
+    A tools/call whose parameters the SDK rejected runs only the outer
+    middleware phase, with the raw message: the tool hooks never see it.
+    """
+    if context.method == _TOOL_CALL_METHOD and isinstance(context.message, mt.CallToolRequestParams):
+        return context.message.name
+    return None
+
+
 def _bound_caller() -> CallerResult:
     """The caller RequestContextMiddleware bound for this message; never a second lookup."""
     caller = current_caller()
@@ -107,6 +119,7 @@ class RequestContextMiddleware(Middleware):
     """Look up the caller once per request and bind it with the request's correlation fields.
 
     Logging, the rejection check and the scope checks all read this snapshot.
+    A caller failure that reaches this boundary leaves as a protocol error.
     """
 
     def __init__(self, mcp_server: "AbstractGitGuardianFastMCP"):
@@ -145,16 +158,23 @@ class RequestContextMiddleware(Middleware):
                 bind_caller(caller),
                 structlog.contextvars.bound_contextvars(**identity, caller_cache=caller.cache_outcome),
             ):
-                return await call_next(context)
+                try:
+                    return await call_next(context)
+                except CallerLookupError as exc:
+                    raise protocol_error(exc) from exc
 
 
 class RequestLoggingMiddleware(Middleware):
-    """Emit one protocol event per MCP request; ToolCallLoggingMiddleware records tool calls."""
+    """Emit one protocol event per MCP request.
+
+    ToolCallLoggingMiddleware records each tool call the SDK parsed; a tools/call
+    it rejected never reaches the tool hooks, so it is logged here.
+    """
 
     @override
     async def on_message(self, context: MiddlewareContext[Any], call_next: CallNext[Any, Any]) -> Any:
         method = context.method
-        if context.type != "request" or method in (_PING_METHOD, _TOOL_CALL_METHOD):
+        if context.type != "request" or method == _PING_METHOD or _parsed_tool_call(context) is not None:
             # Notifications and pings are protocol plumbing, not usage.
             return await call_next(context)
 
@@ -237,8 +257,8 @@ class ScopeFilteringMiddleware(Middleware):
             return await call_next(context)
         caller = _bound_caller()
         if isinstance(caller, CallerFailure) and caller.rejected:
-            tool_name = getattr(context.message, "name", None) if context.method == _TOOL_CALL_METHOD else None
-            if not isinstance(tool_name, str):
+            tool_name = _parsed_tool_call(context)
+            if tool_name is None:
                 raise CallerLookupError(caller)
             raise ToolError(
                 f"Tool '{tool_name}' was not run: the GitGuardian API rejected this token as expired, "

@@ -14,7 +14,8 @@ from fastmcp.tools import Tool
 from typing_extensions import override
 
 from gg_api_core.caller import CallerCache, CallerResult, current_caller, require_caller
-from gg_api_core.caller_failure import CallerFailure
+from gg_api_core.caller_boundary import tool_error
+from gg_api_core.caller_failure import CallerFailure, CallerLookupError
 from gg_api_core.client import GitGuardianClient
 from gg_api_core.icons import get_gitguardian_icons
 from gg_api_core.middleware import (
@@ -95,8 +96,11 @@ class AbstractGitGuardianFastMCP(FastMCP, ABC):
         return await self._caller_cache.resolve(token, self._fetch_token_info_from_api)
 
     async def get_token_info(self) -> dict[str, Any]:
-        """Read the message's snapshot or resolve through the server cache."""
-        return require_caller(current_caller() or await self.get_caller()).token_info
+        """Read the message's snapshot or resolve through the server cache, from a tool body."""
+        try:
+            return require_caller(current_caller() or await self.get_caller()).token_info
+        except CallerLookupError as exc:
+            raise tool_error(exc) from exc
 
     async def get_client(self) -> GitGuardianClient:
         return await get_client(

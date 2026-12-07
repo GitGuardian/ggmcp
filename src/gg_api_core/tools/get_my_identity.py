@@ -6,7 +6,7 @@ from typing import Any
 import httpx
 from pydantic import BaseModel, Field
 
-from gg_api_core.caller import request_token_info
+from gg_api_core.caller_boundary import tool_token_info
 from gg_api_core.utils import get_client
 
 logger = logging.getLogger(__name__)
@@ -35,7 +35,7 @@ class GetMyIdentityResult(BaseModel):
 async def get_my_identity() -> GetMyIdentityResult:
     """Describe the caller: the workspace member the token belongs to, and the token's scopes and expiry."""
     client = await get_client()
-    token_info = await request_token_info(client.get_current_token_info)
+    token_info = await tool_token_info(client.get_current_token_info)
 
     token = {field: token_info.get(field) for field in _TOKEN_FIELDS}
     workspace_id = token_info.get("workspace_id")
