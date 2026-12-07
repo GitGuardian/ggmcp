@@ -2,6 +2,7 @@
 
 import asyncio
 import hashlib
+import logging
 import time
 from collections import OrderedDict
 from collections.abc import Awaitable, Callable, Generator
@@ -14,11 +15,17 @@ import httpx
 
 from gg_api_core.caller_failure import CallerFailure, CallerLookupError
 from gg_api_core.downstream_errors import downstream_status, find_downstream_rejection
+from gg_api_core.sentry_integration import capture_unexpected_error
+
+logger = logging.getLogger(__name__)
 
 FRESH_SECONDS = 300.0
 RETRY_AFTER_FAILURE_SECONDS = 30.0
 STALE_MAX_AGE_SECONDS = 1800.0
 MAX_ENTRIES = 512
+
+# No answer from the API: the request may succeed when repeated.
+_TRANSIENT_TRANSPORT_ERRORS = (httpx.TimeoutException, httpx.NetworkError, httpx.RemoteProtocolError)
 
 # Local OAuth holds its token inside the client.
 _PROCESS_KEY = "__process__"
@@ -92,8 +99,9 @@ class _Backoff:
 class CallerCache:
     """Cache token info under hashed keys and coalesce concurrent refreshes per key.
 
-    A 401 or other non-transient failure discards the old value. A 429, 5xx, or
-    timeout can serve a recent value during backoff. Failures carry safe metadata.
+    A 401 or other non-transient failure discards the old value. A 429, 5xx,
+    timeout, or network error can serve a recent value during backoff. Failures
+    carry safe metadata.
     """
 
     def __init__(self, clock: Callable[[], float] = time.monotonic) -> None:
@@ -142,6 +150,7 @@ class CallerCache:
         except Exception as exc:
             now = self._clock()
             failure = _lookup_failure(exc)
+            _report_unexpected(exc, failure)
             backoff = _Backoff(failure, now + RETRY_AFTER_FAILURE_SECONDS, previous if failure.transient else None)
             self._store(key, backoff)
             return backoff.result(now)
@@ -161,5 +170,19 @@ def _lookup_failure(exc: Exception) -> CallerFailure:
     if status is not None:
         transient = status.code == 429 or 500 <= status.code < 600
     else:
-        transient = isinstance(exc, httpx.TimeoutException)
+        transient = isinstance(exc, _TRANSIENT_TRANSPORT_ERRORS)
     return CallerFailure(type(exc).__name__, status, transient=transient)
+
+
+def _report_unexpected(exc: Exception, failure: CallerFailure) -> None:
+    """Record where a lookup failed when neither an API status nor the network explains it.
+
+    The cache keeps only safe metadata, so this is the one place the original
+    traceback exists. It is reported once per lookup attempt; replays during the
+    backoff report nothing. An API status is already logged with the refusal, and
+    its response is not repeated here.
+    """
+    if failure.status is not None or failure.transient:
+        return
+    logger.error("caller_lookup_failed", exc_info=exc, extra={"error_class": failure.error_class})
+    capture_unexpected_error(exc)

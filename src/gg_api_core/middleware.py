@@ -171,16 +171,15 @@ class RequestLoggingContextMiddleware(Middleware):
 
 
 class DownstreamUnauthorizedMiddleware(Middleware):
-    """Stop rejected requests and signal the HTTP layer on a downstream 401."""
+    """Signal the HTTP layer to answer 401 when a GitGuardian rejection surfaces.
+
+    The exception still propagates, so clients that ignore the HTTP status
+    still get the usual error body.
+    """
 
     @override
     async def on_message(self, context: MiddlewareContext[Any], call_next: CallNext[Any, Any]) -> Any:
         try:
-            caller = current_caller()
-            # Tool dispatch makes the same check inside its logging boundary,
-            # so the refusal carries the tool name and is recorded on its span.
-            if context.method != _TOOL_CALL_METHOD and isinstance(caller, CallerFailure) and caller.rejected:
-                raise CallerLookupError(caller)
             return await call_next(context)
         except Exception as exc:
             if find_downstream_rejection(exc) is not None:
@@ -189,13 +188,33 @@ class DownstreamUnauthorizedMiddleware(Middleware):
 
 
 class ScopeFilteringMiddleware(Middleware):
-    """Hide the tools a token's scopes do not allow, and refuse calls to them."""
+    """Refuse requests from a rejected token, and hide or refuse the tools its scopes do not allow."""
 
     def __init__(self, mcp_server: "AbstractGitGuardianFastMCP"):
         self._mcp_server = mcp_server
 
     async def _caller(self) -> CallerResult:
         return current_caller() or await self._mcp_server.get_caller()
+
+    @override
+    async def on_message(self, context: MiddlewareContext[Any], call_next: CallNext[Any, Any]) -> Any:
+        """Refuse every request from a token the API rejected, before any handler runs.
+
+        This runs for each request, including a tools/call whose parameters the
+        SDK rejected before the tool hooks, where the message is not parsed. A
+        tool call that names its tool is refused as a failed tool call, inside
+        the tool logging middleware, so the refusal is logged with the tool name.
+        """
+        caller = current_caller()
+        if isinstance(caller, CallerFailure) and caller.rejected:
+            tool_name = getattr(context.message, "name", None) if context.method == _TOOL_CALL_METHOD else None
+            if not isinstance(tool_name, str):
+                raise CallerLookupError(caller)
+            raise ToolError(
+                f"Tool '{tool_name}' was not run: the GitGuardian API rejected this token as expired, "
+                "revoked, or invalid. Authenticate again."
+            ) from CallerLookupError(caller)
+        return await call_next(context)
 
     @override
     async def on_list_tools(
@@ -239,11 +258,6 @@ class ScopeFilteringMiddleware(Middleware):
         required = self._mcp_server._tool_scopes.get(tool_name, set())
         caller = await self._caller()
         if isinstance(caller, CallerFailure):
-            if caller.rejected:
-                raise ToolError(
-                    f"Tool '{tool_name}' was not run: the GitGuardian API rejected this token as expired, "
-                    "revoked, or invalid. Authenticate again."
-                ) from CallerLookupError(caller)
             if required:
                 raise ToolError(
                     f"Tool '{tool_name}' was not run: this token's scopes could not be checked."

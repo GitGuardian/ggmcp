@@ -286,6 +286,20 @@ def is_expected_tool_failure(exception: BaseException, *, method: str | None = N
     return type(root) is ToolError or isinstance(root, MissingScopesError)
 
 
+def capture_unexpected_error(exception: BaseException) -> None:
+    """Report a defect the server handles without raising, such as a failed caller lookup.
+
+    The error reaches Sentry with its own traceback, which the refusal it causes
+    no longer carries.
+    """
+    if sentry_sdk is None:
+        return
+    try:
+        sentry_sdk.capture_exception(exception)
+    except Exception as exc:
+        logger.debug("Failed to report an unexpected error to Sentry: %s", exc)
+
+
 def capture_tool_failure(exception: BaseException) -> None:
     """Record a failed tool call on its span, and report it to Sentry when it is unexpected.
 

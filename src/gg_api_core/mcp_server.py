@@ -72,7 +72,7 @@ class AbstractGitGuardianFastMCP(FastMCP, ABC):
 
         # Bind request context before downstream middleware emits logs.
         self.add_middleware(RequestLoggingContextMiddleware(self))
-        # Outside ScopeFilteringMiddleware, so a 401 from the tools/list scope fetch is flagged too.
+        # Outside ScopeFilteringMiddleware, so its refusal of a rejected token is flagged too.
         self.add_middleware(DownstreamUnauthorizedMiddleware())
         # Outside ScopeFilteringMiddleware, so a call it refuses is logged and recorded on its
         # span like any other failed call.

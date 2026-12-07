@@ -20,6 +20,7 @@ from gg_api_core.mcp_server import get_mcp_server
 from gg_api_core.middleware import (
     DownstreamUnauthorizedMiddleware,
     RequestLoggingContextMiddleware,
+    ScopeFilteringMiddleware,
     ToolCallLoggingMiddleware,
 )
 
@@ -319,9 +320,10 @@ class TestRequestLoggingContextMiddleware:
         handler = AsyncMock()
         server = FakeServer(CallerFailure("HTTPStatusError", DownstreamStatus(401)))
         auth = DownstreamUnauthorizedMiddleware()
+        gate = ScopeFilteringMiddleware(server)
 
         async def authorize(ctx):
-            return await auth.on_message(ctx, handler)
+            return await auth.on_message(ctx, lambda inner: gate.on_message(inner, handler))
 
         with pytest.raises(CallerLookupError):
             await RequestLoggingContextMiddleware(server).on_message(_message_ctx(method="initialize"), authorize)

@@ -440,6 +440,41 @@ class TestRejectedToken:
         rejected_events = [r for r in caplog.records if getattr(r, "oauth_step", None) == "downstream_unauthorized"]
         assert len(rejected_events) == 1
 
+    async def test_a_tool_call_from_a_rejected_token_is_refused_as_that_tool_failing(self, mcp_client, gg_api, caplog):
+        """
+        GIVEN a token the GitGuardian API rejects with 401
+        WHEN the client calls a tool
+        THEN the response asks the client to authenticate again, and the refusal is logged as that tool's failure
+        """
+        _reject_token(gg_api)
+        caplog.set_level(logging.INFO, logger="gg_api_core.middleware")
+
+        response = await rpc(
+            mcp_client, "tools/call", {"name": "get_internal_incident", "arguments": {"incident_id": 7}}
+        )
+
+        assert response.status_code == HTTPStatus.UNAUTHORIZED
+        assert "rejected this token" in tool_error_text(response.json()["result"])
+        (failure,) = [r for r in caplog.records if r.getMessage() == "tool_call_failed"]
+        assert (failure.tool, failure.upstream_status, failure.failure_kind) == (
+            "get_internal_incident",
+            401,
+            "expected",
+        )
+
+    async def test_a_malformed_tool_call_from_a_rejected_token_gets_the_challenge(self, mcp_client, gg_api):
+        """
+        GIVEN a token the GitGuardian API rejects with 401
+        WHEN the client sends a tools/call without a tool name, which the SDK refuses before any tool hook
+        THEN the response still asks the client to authenticate again
+        """
+        _reject_token(gg_api)
+
+        response = await rpc(mcp_client, "tools/call", {"arguments": {}})
+
+        assert response.status_code == HTTPStatus.UNAUTHORIZED
+        assert "resource_metadata=" in response.headers["www-authenticate"]
+
     async def test_a_rejected_token_is_looked_up_once_for_a_whole_connect_sequence(self, mcp_client, gg_api):
         """
         GIVEN a token the GitGuardian API rejects with 401

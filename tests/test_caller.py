@@ -1,6 +1,8 @@
 """The rules CallerCache applies to every token lookup."""
 
 import asyncio
+import logging
+import traceback
 
 import httpx
 import pytest
@@ -104,7 +106,17 @@ class TestCallerCache:
         assert first.cache_outcome == second.cache_outcome == after_backoff.cache_outcome == "rejected"
         assert (lookups_while_remembered, lookup.calls) == (2, 3)
 
-    @pytest.mark.parametrize("failure", [_status_error(429), _status_error(503), httpx.ReadTimeout("timeout")])
+    @pytest.mark.parametrize(
+        "failure",
+        [
+            _status_error(429),
+            _status_error(503),
+            httpx.ReadTimeout("timeout"),
+            httpx.ConnectError("connection refused"),
+            httpx.ReadError("connection reset"),
+            httpx.RemoteProtocolError("server disconnected"),
+        ],
+    )
     async def test_a_transient_failure_serves_the_last_good_value_without_asking_again(self, cache, clock, failure):
         """
         GIVEN a token whose cached value expired, and that the API now throttles
@@ -163,6 +175,56 @@ class TestCallerCache:
         assert error.value.__context__ is None
         assert "details from upstream" not in str(error.value)
         assert lookup.calls == 1
+
+    async def test_an_unexpected_failure_is_reported_once_with_its_origin(self, cache, caplog, monkeypatch):
+        """
+        GIVEN a lookup that fails inside the server, with neither an API status nor a network error
+        WHEN the token is resolved, then resolved again during the backoff
+        THEN the first lookup logs and reports the original error with its traceback, and the replay reports nothing
+        """
+        reported: list[BaseException] = []
+        monkeypatch.setattr(caller_module, "capture_unexpected_error", reported.append)
+        caplog.set_level(logging.INFO, logger="gg_api_core.caller")
+
+        def _lookup_bug_origin() -> dict:
+            raise RuntimeError("origin detail")
+
+        async def lookup() -> dict:
+            return _lookup_bug_origin()
+
+        first = await cache.resolve("tok", lookup)
+        second = await cache.resolve("tok", lookup)
+
+        assert first == second == CallerFailure("RuntimeError")
+        (record,) = [r for r in caplog.records if r.getMessage() == "caller_lookup_failed"]
+        assert record.levelno == logging.ERROR
+        assert "_lookup_bug_origin" in "".join(traceback.format_exception(*record.exc_info))
+        assert [str(error) for error in reported] == ["origin detail"]
+        with pytest.raises(CallerLookupError) as replayed:
+            require_caller(second)
+        assert "origin detail" not in str(replayed.value)
+        assert replayed.value.__cause__ is None
+
+    @pytest.mark.parametrize(
+        "failure", [_status_error(500), _status_error(403), _status_error(401), httpx.ConnectError("refused")]
+    )
+    async def test_an_api_answer_or_network_failure_is_not_reported_as_a_defect(
+        self, cache, caplog, monkeypatch, failure
+    ):
+        """
+        GIVEN a lookup the API answers with an error status, or that cannot reach the API
+        WHEN the token is resolved
+        THEN no defect is reported, and the upstream response appears nowhere
+        """
+        reported: list[BaseException] = []
+        monkeypatch.setattr(caller_module, "capture_unexpected_error", reported.append)
+        caplog.set_level(logging.DEBUG)
+
+        await cache.resolve("tok", FakeLookup(failure))
+
+        assert reported == []
+        assert not [r for r in caplog.records if r.getMessage() == "caller_lookup_failed"]
+        assert "details from upstream" not in caplog.text
 
     async def test_concurrent_resolves_share_one_refresh(self, cache):
         started = asyncio.Event()
