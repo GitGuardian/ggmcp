@@ -14,7 +14,7 @@ from gg_api_core.caller_boundary import tool_token_info
 from gg_api_core.caller_failure import CallerFailure, CallerLookupError
 from gg_api_core.client import DownstreamUnauthorizedError
 from gg_api_core.downstream_errors import DownstreamStatus, downstream_status
-from gg_api_core.mcp_server import get_mcp_server
+from gg_api_core.mcp_server import GitGuardianPATEnvMCP
 
 TOKEN_INFO = {"id": "tok-uuid", "scopes": ["scan", "incidents:read"], "member_id": 480870, "workspace_id": 8}
 
@@ -41,10 +41,14 @@ class FakeLookup:
 
     def __init__(self, *results) -> None:
         self.results = list(results)
-        self.calls = 0
+        self.tokens: list[str] = []
 
-    async def __call__(self) -> dict:
-        self.calls += 1
+    @property
+    def calls(self) -> int:
+        return len(self.tokens)
+
+    async def __call__(self, token: str) -> dict:
+        self.tokens.append(token)
         result = self.results.pop(0) if len(self.results) > 1 else self.results[0]
         if isinstance(result, Exception):
             raise result
@@ -153,7 +157,7 @@ class TestCallerCache:
         clock.now += caller_module.STALE_MAX_AGE_SECONDS - 1
         calls = 0
 
-        async def slow_lookup():
+        async def slow_lookup(_token: str):
             nonlocal calls
             calls += 1
             clock.now += caller_module.RETRY_AFTER_FAILURE_SECONDS + 1
@@ -193,7 +197,7 @@ class TestCallerCache:
         def _lookup_bug_origin() -> dict:
             raise RuntimeError("origin detail")
 
-        async def lookup() -> dict:
+        async def lookup(_token: str) -> dict:
             return _lookup_bug_origin()
 
         first = await cache.resolve("tok", lookup)
@@ -262,43 +266,33 @@ class TestCallerCache:
         assert not [r for r in caplog.records if r.getMessage() == "caller_lookup_failed"]
         assert "details from upstream" not in caplog.text
 
-    async def test_each_generation_of_the_process_token_is_a_new_caller(self, cache):
+    async def test_each_lookup_sends_the_token_it_is_cached_under(self, cache):
         """
-        GIVEN local OAuth, whose client replaced its token after the first lookup
-        WHEN the process token is resolved for the old generation, then twice for the new one
-        THEN the new generation is looked up on its first resolve and served from the cache after
-        """
-        old, new = {"scopes": ["scan"]}, {"scopes": ["scan", "incidents:read"]}
-
-        first = await cache.resolve(None, FakeLookup(old), generation=0)
-        replaced = await cache.resolve(None, FakeLookup(new), generation=1)
-        again = await cache.resolve(None, FakeLookup(old), generation=1)
-
-        assert first == Caller(old, "miss")
-        assert replaced == Caller(new, "miss")
-        assert again == Caller(new, "hit")
-
-    async def test_a_lookup_for_an_earlier_generation_cannot_replace_the_current_caller(self, cache):
-        """
-        GIVEN a lookup of the process token still running when the client replaces the token
-        WHEN the new generation is resolved, and the earlier lookup then finishes with the old token's info
-        THEN the new generation does not wait for the earlier lookup, and keeps its own value
+        GIVEN one token still being looked up, such as a token the local client has since replaced
+        WHEN another token is resolved, and the first lookup then finishes
+        THEN the second does not wait for the first, each lookup sends its own token, and each
+             token keeps the value its own lookup returned
         """
         old, new = {"scopes": ["scan"]}, {"scopes": ["scan", "incidents:read"]}
         release = asyncio.Event()
+        sent: list[str] = []
 
-        async def slow_old_lookup() -> dict:
+        async def slow_old_lookup(token: str) -> dict:
+            sent.append(token)
             await release.wait()
             return old
 
-        earlier = asyncio.create_task(cache.resolve(None, slow_old_lookup, generation=0))
+        earlier = asyncio.create_task(cache.resolve("old-token", slow_old_lookup))
         await asyncio.sleep(0)
-        replaced = await cache.resolve(None, FakeLookup(new), generation=1)
+        new_lookup = FakeLookup(new)
+        replaced = await cache.resolve("new-token", new_lookup)
         release.set()
 
         assert await earlier == Caller(old, "miss")
         assert replaced == Caller(new, "miss")
-        assert await cache.resolve(None, FakeLookup(old), generation=1) == Caller(new, "hit")
+        assert (sent, new_lookup.tokens) == (["old-token"], ["new-token"])
+        assert await cache.resolve("new-token", FakeLookup(old)) == Caller(new, "hit")
+        assert await cache.resolve("old-token", FakeLookup(new)) == Caller(old, "hit")
 
     async def test_concurrent_resolves_share_one_refresh(self, cache):
         started = asyncio.Event()
@@ -306,7 +300,7 @@ class TestCallerCache:
         waiter_started = asyncio.Event()
         fetches = 0
 
-        async def fetch():
+        async def fetch(_token: str):
             nonlocal fetches
             fetches += 1
             started.set()
@@ -338,7 +332,7 @@ class TestCallerCache:
         started = asyncio.Event()
         release = asyncio.Event()
 
-        async def slow_failing_lookup():
+        async def slow_failing_lookup(_token: str):
             started.set()
             await release.wait()
             raise httpx.ReadTimeout("slow")
@@ -364,7 +358,7 @@ class TestCallerCache:
         waiter_started = asyncio.Event()
         lookup = FakeLookup(TOKEN_INFO)
 
-        async def cancelled_fetch():
+        async def cancelled_fetch(_token: str):
             started.set()
             await asyncio.Event().wait()
 
@@ -403,7 +397,7 @@ class TestToolTokenInfo:
         lookup = FakeLookup(RuntimeError("a bound caller needs no lookup"))
 
         with bind_caller(Caller(TOKEN_INFO, "hit")):
-            assert await tool_token_info(lookup) == TOKEN_INFO
+            assert await tool_token_info(lambda: lookup("tok-standalone")) == TOKEN_INFO
         assert lookup.calls == 0
 
     async def test_a_tool_refused_by_its_message_caller_does_not_look_the_token_up(self):
@@ -415,7 +409,7 @@ class TestToolTokenInfo:
         lookup = FakeLookup(TOKEN_INFO)
 
         with bind_caller(CallerFailure("RuntimeError")), pytest.raises(ToolError) as refused:
-            await tool_token_info(lookup)
+            await tool_token_info(lambda: lookup("tok-standalone"))
 
         assert str(refused.value) == "The caller lookup failed (RuntimeError)."
         assert isinstance(refused.value.__cause__, CallerLookupError)
@@ -424,7 +418,7 @@ class TestToolTokenInfo:
     async def test_outside_a_message_a_tool_looks_the_token_up(self):
         lookup = FakeLookup(TOKEN_INFO)
 
-        assert await tool_token_info(lookup) == TOKEN_INFO
+        assert await tool_token_info(lambda: lookup("tok-standalone")) == TOKEN_INFO
         assert lookup.calls == 1
 
     async def test_the_server_reads_token_info_through_its_cache_outside_a_message(self):
@@ -433,15 +427,14 @@ class TestToolTokenInfo:
         WHEN its token info is read twice, then after its lookup fails
         THEN the first two reads share one lookup, and the failure is the tool failure a tool would raise
         """
-        server = get_mcp_server("token info outside a message")
-        server.get_personal_access_token = lambda: "tok-standalone"
+        server = GitGuardianPATEnvMCP("token info outside a message", personal_access_token="tok-standalone")
         lookup = FakeLookup(TOKEN_INFO)
-        server._fetch_token_info_from_api = lookup
+        server._lookup_token_info = lookup
 
         assert await server.get_token_info() == await server.get_token_info() == TOKEN_INFO
-        assert lookup.calls == 1
+        assert lookup.tokens == ["tok-standalone"]
 
-        server.get_personal_access_token = lambda: "tok-failing"
-        server._fetch_token_info_from_api = FakeLookup(_status_error(401))
+        server.personal_access_token = "tok-failing"
+        server._lookup_token_info = FakeLookup(_status_error(401))
         with pytest.raises(ToolError, match="Authenticate again"):
             await server.get_token_info()

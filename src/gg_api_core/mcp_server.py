@@ -18,6 +18,7 @@ from gg_api_core.caller_boundary import tool_token_info
 from gg_api_core.caller_failure import CallerFailure
 from gg_api_core.client import GitGuardianClient
 from gg_api_core.icons import get_gitguardian_icons
+from gg_api_core.local_sign_in import LocalSignIn
 from gg_api_core.middleware import (
     DownstreamUnauthorizedMiddleware,
     RequestContextMiddleware,
@@ -31,7 +32,7 @@ from gg_api_core.oauth_proxy_auth import (
     create_oauth_proxy,
 )
 from gg_api_core.settings import get_settings
-from gg_api_core.utils import get_client, single_tenant_credential_generation
+from gg_api_core.utils import get_client
 from gg_api_core.version import APP_VERSION
 
 # Configure logger
@@ -87,21 +88,20 @@ class AbstractGitGuardianFastMCP(FastMCP, ABC):
         """Get the personal access token for the current request"""
         pass
 
-    def credential_generation(self) -> int:
-        """Tell apart the tokens the process holds in turn, when it holds the token itself."""
-        return 0
-
     async def get_caller(self) -> CallerResult:
-        """Resolve the caller through the per-token cache."""
+        """Resolve the caller of the request's token through the per-token cache."""
         try:
             token = self.get_personal_access_token()
         except ValidationError as exc:
             failure = CallerFailure(type(exc).__name__)
             report_lookup_failure(exc, failure)
             return failure
-        return await self._caller_cache.resolve(
-            token, self._fetch_token_info_from_api, generation=self.credential_generation()
-        )
+        if token is None:
+            raise RuntimeError(f"{type(self).__name__} has no token to look up and must resolve its caller itself")
+        return await self._resolve_token(token)
+
+    async def _resolve_token(self, token: str) -> CallerResult:
+        return await self._caller_cache.resolve(token, self._lookup_token_info)
 
     async def get_token_info(self) -> dict[str, Any]:
         """Read the caller's token info from a tool body; outside a message, through this server's cache."""
@@ -159,8 +159,9 @@ class AbstractGitGuardianFastMCP(FastMCP, ABC):
         self.add_tool(ModelArgumentsTool.from_function_tool(Tool.from_function(fn, *args, **kwargs), model))
         return fn
 
-    async def _fetch_token_info_from_api(self) -> dict[str, Any]:
-        client = await self.get_client()
+    async def _lookup_token_info(self, token: str) -> dict[str, Any]:
+        """Look the token up through a client that sends it and never replaces it."""
+        client = await get_client(personal_access_token=token)
         return await client.get_current_token_info()
 
 
@@ -190,15 +191,34 @@ class GitGuardianLocalOAuthMCP(AbstractGitGuardianFastMCP):
 
     authentication_mode = AuthenticationMode.LOCAL_OAUTH_FLOW
 
+    def __init__(self, *args: Any, **kwargs: Any) -> None:
+        super().__init__(*args, **kwargs)
+        self._sign_in = LocalSignIn()
+
     @override
     def get_personal_access_token(self) -> str | None:
         # It will be actually provided within the client by the OAuth flow, or from the filesystem storage
         return None
 
     @override
-    def credential_generation(self) -> int:
-        # The client replaces a token the API rejects, and the next message is the new token's.
-        return single_tenant_credential_generation()
+    async def get_caller(self) -> CallerResult:
+        """Resolve the caller of the token the process signed in with.
+
+        Each token is looked up with that token alone and cached under its own
+        key. When the API rejects it, a new sign-in replaces it, once for all the
+        messages that sent it, and the replacement is resolved in turn: no value,
+        failure or fallback passes from one token to the next.
+        """
+        token = await self._sign_in.token()
+        if isinstance(token, CallerFailure):
+            return token
+        caller = await self._resolve_token(token)
+        if isinstance(caller, CallerFailure) and caller.rejected:
+            replacement = await self._sign_in.replace(token, caller)
+            if isinstance(replacement, CallerFailure):
+                return replacement
+            caller = await self._resolve_token(replacement)
+        return caller
 
 
 class GitGuardianPATEnvMCP(AbstractGitGuardianFastMCP):

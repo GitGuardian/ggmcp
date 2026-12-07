@@ -9,16 +9,20 @@ Both translations keep the CallerLookupError as the cause, so failure logging,
 Sentry and the 401 challenge read the same failure.
 """
 
+from collections.abc import Awaitable, Callable
 from typing import Any
 
 from fastmcp.exceptions import ToolError
 from mcp.shared.exceptions import MCPError
 from mcp.types import INTERNAL_ERROR
 
-from gg_api_core.caller import TokenLookup, current_caller, require_caller
+from gg_api_core.caller import current_caller, require_caller
 from gg_api_core.caller_failure import CallerLookupError
 from gg_api_core.request_headers import current_tool
 from gg_api_core.utils import get_client
+
+# Looks up the token info of a tool called outside an MCP message.
+StandaloneLookup = Callable[[], Awaitable[dict[str, Any]]]
 
 
 def tool_error(exc: CallerLookupError) -> ToolError:
@@ -32,7 +36,7 @@ def protocol_error(exc: CallerLookupError) -> MCPError:
     return MCPError(INTERNAL_ERROR, str(exc))
 
 
-async def tool_token_info(standalone_lookup: TokenLookup | None = None) -> dict[str, Any]:
+async def tool_token_info(standalone_lookup: StandaloneLookup | None = None) -> dict[str, Any]:
     """Read the caller's token info from a tool body, before the tool needs a client.
 
     Inside an MCP message this is the message's caller: a cached failure refuses

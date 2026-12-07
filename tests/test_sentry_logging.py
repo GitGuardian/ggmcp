@@ -20,7 +20,7 @@ from gg_api_core.caller_failure import CallerFailure, CallerLookupError
 from gg_api_core.client import DownstreamUnauthorizedError
 from gg_api_core.downstream_errors import DownstreamStatus
 from gg_api_core.logging_config import configure_logging
-from gg_api_core.mcp_server import get_mcp_server
+from gg_api_core.mcp_server import GitGuardianPATEnvMCP, get_mcp_server
 from gg_api_core.model_arguments import ToolBodyError
 from gg_api_core.redirects import CrossOriginRedirectError
 from gg_api_core.scopes import MissingScopesError
@@ -504,16 +504,15 @@ class TestExpectedToolFailures:
              the traceback
         """
         sentry_events, sentry_transactions = sentry_capture
-        mcp = get_mcp_server("Sentry lookup failure test")
-        mcp.get_personal_access_token = lambda: "tok-failing-lookup"
+        mcp = GitGuardianPATEnvMCP("Sentry lookup failure test", personal_access_token="tok-failing-lookup")
 
         def _lookup_bug_origin() -> dict:
             raise failure
 
-        async def fetch_token_info() -> dict:
+        async def lookup_token_info(_token: str) -> dict:
             return _lookup_bug_origin()
 
-        mcp._fetch_token_info_from_api = fetch_token_info
+        mcp._lookup_token_info = lookup_token_info
 
         @mcp.tool(name="scoped_tool", required_scopes=["incidents:read"])
         async def scoped_tool():

@@ -79,13 +79,9 @@ async def get_client(personal_access_token: str | None = None, user_agent: str |
     return _client_singleton
 
 
-def single_tenant_credential_generation() -> int:
-    """The generation of the single-tenant client's token, for telling its callers apart.
-
-    Before the first sign-in there is no client; the first token keeps that
-    generation, 0, so the lookup that signs in describes the first token.
-    """
-    return _client_singleton.credential_generation if _client_singleton is not None else 0
+def single_tenant_client() -> GitGuardianClient | None:
+    """The single-tenant client, if a sign-in created it, without signing in."""
+    return _client_singleton
 
 
 def _get_token_from_request_headers() -> str:

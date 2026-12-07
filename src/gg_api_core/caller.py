@@ -27,10 +27,8 @@ MAX_ENTRIES = 512
 # No answer from the API: the request may succeed when repeated.
 _TRANSIENT_TRANSPORT_ERRORS = (httpx.TimeoutException, httpx.NetworkError, httpx.RemoteProtocolError)
 
-# Local OAuth holds its token inside the client, which replaces it when the API rejects it.
-_PROCESS_KEY = "__process__"
-
-TokenLookup = Callable[[], Awaitable[dict[str, Any]]]
+# Looks up the info of the token it is given, sending that token and no other.
+TokenLookup = Callable[[str], Awaitable[dict[str, Any]]]
 
 
 @dataclass(frozen=True)
@@ -115,16 +113,13 @@ class CallerCache:
         self._entries: OrderedDict[str, _Value | _Backoff] = OrderedDict()
         self._pending: dict[str, asyncio.Future[_Value | _Backoff | None]] = {}
 
-    async def resolve(self, token: str | None, fetch: TokenLookup, *, generation: int = 0) -> CallerResult:
-        """Return token info or a failure.
+    async def resolve(self, token: str, lookup: TokenLookup) -> CallerResult:
+        """Return the token's info or a failure, from a lookup that sends this token alone.
 
-        None as a token identifies local OAuth, whose client holds the token. Its
-        generation counts the times the client replaced it: each replacement is
-        a new caller, looked up on its first message. A lookup still running for
-        an earlier generation stores its result under that generation, where no
-        later message reads it.
+        An entry describes the one token it is keyed by: its value, its failure,
+        and the value served during a backoff all come from that token.
         """
-        key = f"{_PROCESS_KEY}:{generation}" if token is None else hashlib.sha256(token.encode()).hexdigest()
+        key = hashlib.sha256(token.encode()).hexdigest()
         while (pending := self._pending.get(key)) is not None:
             # A refresh is in flight: wait for the entry it stores, then read it
             # at this request's time, like any other read. A cancelled waiter
@@ -143,7 +138,7 @@ class CallerCache:
         stored = None
         try:
             previous = entry.previous if isinstance(entry, _Backoff) else entry
-            stored = await self._refresh(key, previous, fetch)
+            stored = await self._refresh(key, token, previous, lookup)
         finally:
             del self._pending[key]
             pending.set_result(stored)
@@ -151,9 +146,9 @@ class CallerCache:
             return Caller(stored.token_info, "miss")
         return stored.result(self._clock())
 
-    async def _refresh(self, key: str, previous: _Value | None, fetch: TokenLookup) -> _Value | _Backoff:
+    async def _refresh(self, key: str, token: str, previous: _Value | None, lookup: TokenLookup) -> _Value | _Backoff:
         try:
-            token_info = await fetch()
+            token_info = await lookup(token)
             scopes = token_info.get("scopes") if isinstance(token_info, dict) else None
             if not isinstance(token_info, dict) or (
                 scopes is not None and (not isinstance(scopes, list) or not all(isinstance(s, str) for s in scopes))
@@ -161,7 +156,7 @@ class CallerCache:
                 raise ValueError("Invalid token info from GitGuardian")
         except Exception as exc:
             now = self._clock()
-            failure = _lookup_failure(exc)
+            failure = lookup_failure(exc)
             if not failure.client_fault:
                 report_lookup_failure(exc, failure)
             backoff = _Backoff(failure, now + RETRY_AFTER_FAILURE_SECONDS, previous if failure.transient else None)
@@ -179,7 +174,8 @@ class CallerCache:
             self._entries.popitem(last=False)
 
 
-def _lookup_failure(exc: Exception) -> CallerFailure:
+def lookup_failure(exc: Exception) -> CallerFailure:
+    """The safe metadata of a failed lookup or sign-in."""
     status = find_downstream_rejection(exc) or downstream_status(exc)
     if status is not None:
         transient = status.code == 429 or 500 <= status.code < 600

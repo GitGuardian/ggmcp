@@ -14,9 +14,12 @@ from typing import Any, Iterator
 import httpx
 import pytest
 from fastmcp import Client
+from mcp.shared.exceptions import MCPError
 
+from gg_api_core import caller as caller_module
 from gg_api_core import client as client_module
 from gg_api_core import oauth, utils
+from gg_api_core.caller import CallerCache
 from gg_api_core.mcp_server import get_mcp_server
 from gg_mcp_server.server import build_http_app, build_server
 from tests.e2e.conftest import _run_lifespan
@@ -248,9 +251,7 @@ class TestSingleTenantSelfHealing:
         """
         GIVEN a stored sign-in token the API rejects, and a new sign-in that yields another token
         WHEN a stdio client connects and lists tools
-        THEN the startup lookup retries with the new token, and the client connects with every tool.
-             The startup lookup began with the stored token, so its answer is not trusted for the new
-             one: the first message looks the new token up again.
+        THEN the startup signs in again and looks the new token up once, and the client connects with every tool
         """
         monkeypatch.delenv("GITGUARDIAN_PERSONAL_ACCESS_TOKEN")
         monkeypatch.setenv("ENABLE_LOCAL_OAUTH", "true")
@@ -274,7 +275,7 @@ class TestSingleTenantSelfHealing:
         async with Client(build_server()) as client:
             tools = await client.list_tools()
 
-        assert seen_authorization == ["Token stored-token", "Token new-token", "Token new-token"]
+        assert seen_authorization == ["Token stored-token", "Token new-token"]
         assert {tool.name for tool in tools} == EXPECTED_FULL_TOOL_CATALOG
 
     async def test_a_token_replaced_during_a_tool_call_is_the_caller_of_the_next_message(
@@ -331,6 +332,62 @@ class TestSingleTenantSelfHealing:
             "Token new-token",
         ]
         assert identity.structured_content["token"]["scopes"] == token_info()["scopes"]
+
+    async def test_a_replacement_token_never_falls_back_to_the_rejected_tokens_caller(
+        self,
+        stdio_env: None,
+        gg_api: Any,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """
+        GIVEN a stdio session whose token can only read incidents, cached and then expired
+        WHEN the API rejects that token on its next lookup, and the new sign-in's token cannot be looked up yet
+        THEN the message fails with the new token's failure instead of serving the old token's tools,
+             and once the new token's backoff ends, every tool is listed
+        """
+        monkeypatch.delenv("GITGUARDIAN_PERSONAL_ACCESS_TOKEN")
+        monkeypatch.setenv("ENABLE_LOCAL_OAUTH", "true")
+        sign_ins = iter(["old-token", "new-token"])
+
+        async def sign_in(*_args: Any, **_kwargs: Any) -> str:
+            return next(sign_ins)
+
+        monkeypatch.setattr(utils, "acquire_single_tenant_token", sign_in)
+        monkeypatch.setattr(client_module, "acquire_single_tenant_token", sign_in)
+        clock = [1000.0]
+        answers = {
+            "Token old-token": [httpx.Response(200, json=token_info(["incidents:read"]))],
+            "Token new-token": [httpx.ConnectError("unreachable")],
+        }
+
+        def answer(request: httpx.Request) -> httpx.Response:
+            queue = answers[request.headers["Authorization"]]
+            result = queue.pop(0) if len(queue) > 1 else queue[0]
+            if isinstance(result, Exception):
+                raise result
+            return result
+
+        token_route = gg_api.get("/api_tokens/self").mock(side_effect=answer)
+        server = build_server()
+        server._caller_cache = CallerCache(clock=lambda: clock[0])
+
+        async with Client(server) as client:
+            old_tools = {tool.name for tool in await client.list_tools()}
+            answers["Token old-token"] = [httpx.Response(401, json={"detail": "Invalid API key."})]
+            clock[0] += caller_module.FRESH_SECONDS
+            with pytest.raises(MCPError, match=r"failed \(ConnectError\)"):
+                await client.list_tools()
+            answers["Token new-token"] = [httpx.Response(200, json=token_info())]
+            clock[0] += caller_module.RETRY_AFTER_FAILURE_SECONDS
+            new_tools = {tool.name for tool in await client.list_tools()}
+
+        assert old_tools < new_tools == EXPECTED_FULL_TOOL_CATALOG
+        assert [call.request.headers["Authorization"] for call in token_route.calls] == [
+            "Token old-token",
+            "Token old-token",
+            "Token new-token",
+            "Token new-token",
+        ]
 
     async def test_identity_calls_during_a_failed_sign_in_backoff_do_not_sign_in_again(
         self,

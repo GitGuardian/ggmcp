@@ -464,15 +464,31 @@ class GitGuardianClient:
 
         self._init_urls(gitguardian_url)
         self._oauth_token = personal_access_token
-        self._credential_generation = 0
         self._allow_token_refresh = allow_token_refresh
         self._user_agent = user_agent
         self._token_info: Any | None = None
 
     @property
-    def credential_generation(self) -> int:
-        """How many times the client has replaced or cleared its token since it was created."""
-        return self._credential_generation
+    def token(self) -> str | None:
+        """The token the client sends, or None once it cleared a token the API rejected."""
+        return self._oauth_token
+
+    async def sign_in_again(self, rejected: str | None) -> str:
+        """Return a token to send instead of ``rejected``: the client's own, or a new sign-in.
+
+        The client's token is returned as is unless it is the rejected one, so a
+        token already replaced is not replaced again. A rejected token is cleared
+        from memory and storage, and with no token left the single-tenant sign-in
+        runs again. Raises when the sign-in fails.
+        """
+        if self._oauth_token is not None and self._oauth_token != rejected:
+            return self._oauth_token
+        if self._oauth_token is not None:
+            self.clear_invalid_token_from_storage()
+        token = await acquire_single_tenant_token(dashboard_url=self.dashboard_url, public_api_url=self.public_api_url)
+        self._oauth_token = token
+        self._token_info = None
+        return token
 
     def _base_headers(self, *, privacy_mode: bool = True) -> dict[str, str]:
         """Build request-local headers, keeping privacy enabled by default."""
@@ -548,7 +564,6 @@ class GitGuardianClient:
 
         # Clear in-memory token
         self._oauth_token = None
-        self._credential_generation += 1
         self._token_info = None
 
         # Clear token from file storage
@@ -597,7 +612,6 @@ class GitGuardianClient:
                 public_api_url=self.public_api_url,
             )
             self._oauth_token = new_token
-            self._credential_generation += 1
             self._token_info = None
             logger.info("Token refreshed successfully")
             return True
