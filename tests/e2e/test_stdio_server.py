@@ -7,6 +7,7 @@ itself is covered by test_stdio_transport.py. As in the remote suite, only
 the outbound GitGuardian API is faked with respx.
 """
 
+from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any, Iterator
 
@@ -16,6 +17,7 @@ from fastmcp import Client
 
 from gg_api_core import client as client_module
 from gg_api_core import oauth, utils
+from gg_api_core.mcp_server import get_mcp_server
 from gg_mcp_server.server import build_http_app, build_server
 from tests.e2e.conftest import _run_lifespan
 from tests.e2e.harness import (
@@ -156,9 +158,28 @@ class TestStartupScopeCache:
             await client.list_tools()
             await client.list_tools()
 
-        assert scope_route.call_count == calls_after_first_list
+        assert scope_route.call_count == calls_after_first_list == 1
         assert_authenticated_request(scope_route, STDIO_PAT)
         assert "transport=stdio" in scope_route.calls.last.request.headers["User-Agent"]
+
+    async def test_startup_composes_with_a_supplied_lifespan(self, stdio_env, mock_token_scopes):
+        token_route = mock_token_scopes()
+        events = []
+
+        @asynccontextmanager
+        async def original_lifespan(server):
+            assert token_route.call_count == 0
+            events.append("open")
+            try:
+                yield {"ready": True}
+            finally:
+                events.append("close")
+
+        async with Client(get_mcp_server("stdio", lifespan=original_lifespan)):
+            assert token_route.call_count == 1
+            assert events == ["open"]
+
+        assert events == ["open", "close"]
 
     async def test_a_scope_hidden_tool_is_refused_before_reaching_the_api(
         self,

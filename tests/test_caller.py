@@ -1,18 +1,25 @@
 """The rules CallerCache applies to every token lookup."""
 
+import asyncio
+
 import httpx
 import pytest
 
 from gg_api_core import caller as caller_module
-from gg_api_core.caller import CallerCache, CallerLookupError
+from gg_api_core.caller import Caller, CallerCache, require_caller
+from gg_api_core.caller_failure import CallerFailure, CallerLookupError
 from gg_api_core.client import DownstreamUnauthorizedError
 
 TOKEN_INFO = {"id": "tok-uuid", "scopes": ["scan", "incidents:read"], "member_id": 480870, "workspace_id": 8}
 
 
-def _throttled() -> httpx.HTTPStatusError:
-    request = httpx.Request("GET", "https://api.gitguardian.com/v1/api_tokens/self")
-    return httpx.HTTPStatusError("429", request=request, response=httpx.Response(429, request=request))
+def _status_error(status: int = 429) -> httpx.HTTPStatusError:
+    request = httpx.Request(
+        "GET", "https://api.gitguardian.com/v1/api_tokens/self", headers={"Authorization": "Token fake"}
+    )
+    return httpx.HTTPStatusError(
+        "details from upstream", request=request, response=httpx.Response(status, request=request)
+    )
 
 
 class FakeClock:
@@ -74,7 +81,8 @@ class TestCallerCache:
         first = await cache.resolve("tok-a", FakeLookup({"member_id": 1}))
         second = await cache.resolve("tok-b", FakeLookup({"member_id": 2}))
 
-        assert (first.member_id, second.member_id) == (1, 2)
+        assert require_caller(first).token_info["member_id"] == 1
+        assert require_caller(second).token_info["member_id"] == 2
 
     async def test_a_rejected_token_stays_rejected_until_a_lookup_succeeds(self, cache, clock):
         """
@@ -86,24 +94,23 @@ class TestCallerCache:
         await cache.resolve("tok", lookup)
         clock.now += caller_module.FRESH_SECONDS
 
-        with pytest.raises(DownstreamUnauthorizedError):
-            await cache.resolve("tok", lookup)
-        with pytest.raises(DownstreamUnauthorizedError):
-            await cache.resolve("tok", lookup)
+        first = await cache.resolve("tok", lookup)
+        second = await cache.resolve("tok", lookup)
         lookups_while_remembered = lookup.calls
         clock.now += caller_module.RETRY_AFTER_FAILURE_SECONDS
-        with pytest.raises(DownstreamUnauthorizedError):
-            await cache.resolve("tok", lookup)
+        after_backoff = await cache.resolve("tok", lookup)
 
+        assert first.cache_outcome == second.cache_outcome == after_backoff.cache_outcome == "rejected"
         assert (lookups_while_remembered, lookup.calls) == (2, 3)
 
-    async def test_a_throttled_lookup_serves_the_last_good_value_without_asking_again(self, cache, clock):
+    @pytest.mark.parametrize("failure", [_status_error(429), _status_error(503), httpx.ReadTimeout("timeout")])
+    async def test_a_transient_failure_serves_the_last_good_value_without_asking_again(self, cache, clock, failure):
         """
         GIVEN a token whose cached value expired, and that the API now throttles
         WHEN it is resolved twice within the retry delay
         THEN both resolves serve the last good value as stale, and the API is asked once
         """
-        lookup = FakeLookup(TOKEN_INFO, _throttled())
+        lookup = FakeLookup(TOKEN_INFO, failure)
         await cache.resolve("tok", lookup)
         clock.now += caller_module.FRESH_SECONDS
 
@@ -111,38 +118,99 @@ class TestCallerCache:
         second = await cache.resolve("tok", lookup)
 
         assert (first.cache_outcome, second.cache_outcome) == ("stale", "stale")
-        assert first.scopes == {"scan", "incidents:read"}
+        assert require_caller(first).scopes == {"scan", "incidents:read"}
         assert lookup.calls == 2
 
-    async def test_a_value_too_old_to_serve_stale_is_not_served(self, cache, clock):
-        """
-        GIVEN a token last looked up longer ago than the stale limit, and that the API now throttles
-        WHEN it is resolved
-        THEN the throttling error is raised
-        """
-        lookup = FakeLookup(TOKEN_INFO, _throttled())
+    @pytest.mark.parametrize("failure", [_status_error(403), RuntimeError("bug"), {"scopes": [1]}])
+    async def test_a_permanent_failure_never_serves_the_last_good_value(self, cache, clock, failure):
+        lookup = FakeLookup(TOKEN_INFO, failure)
         await cache.resolve("tok", lookup)
-        clock.now += caller_module.STALE_MAX_AGE_SECONDS + 1
+        clock.now += caller_module.FRESH_SECONDS
 
-        with pytest.raises(httpx.HTTPStatusError):
-            await cache.resolve("tok", lookup)
+        result = await cache.resolve("tok", lookup)
 
-    async def test_a_failure_with_nothing_cached_is_raised_again_without_asking_again(self, cache):
-        """
-        GIVEN a token never looked up, and that the API throttles
-        WHEN it is resolved twice within the retry delay
-        THEN the first resolve raises the throttling error, the second a lookup error caused by it,
-             and the API is asked once
-        """
-        throttled = _throttled()
-        lookup = FakeLookup(throttled)
+        assert isinstance(result, CallerFailure)
+        assert not result.transient
 
-        with pytest.raises(httpx.HTTPStatusError):
-            await cache.resolve("tok", lookup)
-        with pytest.raises(CallerLookupError) as remembered:
-            await cache.resolve("tok", lookup)
+    async def test_age_and_backoff_are_measured_at_refresh_completion(self, cache, clock):
+        await cache.resolve("tok", FakeLookup(TOKEN_INFO))
+        clock.now += caller_module.STALE_MAX_AGE_SECONDS - 1
+        calls = 0
 
-        assert remembered.value.__cause__ is throttled
+        async def slow_lookup():
+            nonlocal calls
+            calls += 1
+            clock.now += caller_module.RETRY_AFTER_FAILURE_SECONDS + 1
+            raise httpx.ReadTimeout("timeout")
+
+        first = await cache.resolve("tok", slow_lookup)
+        second = await cache.resolve("tok", slow_lookup)
+
+        assert first == second == CallerFailure("ReadTimeout", transient=True)
+        assert calls == 1
+
+    async def test_a_failure_replays_safe_metadata_without_asking_again(self, cache):
+        lookup = FakeLookup(_status_error())
+        first = await cache.resolve("tok", lookup)
+        second = await cache.resolve("tok", lookup)
+
+        assert first == second == CallerFailure("HTTPStatusError", status_code=429, transient=True)
+        with pytest.raises(CallerLookupError) as error:
+            require_caller(second)
+        assert error.value.status_code == 429
+        assert error.value.__cause__ is None
+        assert error.value.__context__ is None
+        assert "details from upstream" not in str(error.value)
+        assert lookup.calls == 1
+
+    async def test_concurrent_resolves_share_one_refresh(self, cache):
+        started = asyncio.Event()
+        release = asyncio.Event()
+        waiter_started = asyncio.Event()
+        fetches = 0
+
+        async def fetch():
+            nonlocal fetches
+            fetches += 1
+            started.set()
+            await release.wait()
+            return TOKEN_INFO
+
+        async def wait_for_caller():
+            waiter_started.set()
+            return await cache.resolve("tok", fetch)
+
+        owner = asyncio.create_task(cache.resolve("tok", fetch))
+        await started.wait()
+        waiter = asyncio.create_task(wait_for_caller())
+        await waiter_started.wait()
+        release.set()
+
+        assert await asyncio.gather(owner, waiter) == [Caller(TOKEN_INFO, "miss"), Caller(TOKEN_INFO, "hit")]
+        assert fetches == 1
+
+    async def test_waiter_takes_over_when_refresh_owner_is_cancelled(self, cache):
+        started = asyncio.Event()
+        waiter_started = asyncio.Event()
+        lookup = FakeLookup(TOKEN_INFO)
+
+        async def cancelled_fetch():
+            started.set()
+            await asyncio.Event().wait()
+
+        async def wait_for_caller():
+            waiter_started.set()
+            return await cache.resolve("tok", lookup)
+
+        owner = asyncio.create_task(cache.resolve("tok", cancelled_fetch))
+        await started.wait()
+        waiter = asyncio.create_task(wait_for_caller())
+        await waiter_started.wait()
+        owner.cancel()
+
+        with pytest.raises(asyncio.CancelledError):
+            await owner
+        assert await asyncio.wait_for(waiter, 1) == Caller(TOKEN_INFO, "miss")
         assert lookup.calls == 1
 
     async def test_the_cache_holds_a_bounded_number_of_tokens(self, cache, monkeypatch):

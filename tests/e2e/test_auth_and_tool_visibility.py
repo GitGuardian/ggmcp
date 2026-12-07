@@ -8,6 +8,7 @@ GitGuardian API).
 
 import asyncio
 import json
+import logging
 import re
 from http import HTTPStatus
 
@@ -222,11 +223,9 @@ class TestScopeBasedToolVisibility:
         # from the same cached token info.
         assert token_route.call_count == 2
 
-    @pytest.mark.parametrize(
-        ("ttl_seconds", "looked_up_again"), [(300.0, False), (0.0, True)], ids=["fresh", "expired"]
-    )
+    @pytest.mark.parametrize(("ttl_seconds", "new_lookups"), [(300.0, 0), (0.0, 1)], ids=["fresh", "expired"])
     async def test_a_tokens_scopes_are_looked_up_again_only_once_its_cache_entry_expires(
-        self, mcp_client, mock_token_scopes, monkeypatch, ttl_seconds, looked_up_again
+        self, mcp_client, mock_token_scopes, monkeypatch, ttl_seconds, new_lookups
     ):
         """
         GIVEN a token whose scopes were looked up for a first tools/list
@@ -241,7 +240,8 @@ class TestScopeBasedToolVisibility:
         second = await list_tool_names(mcp_client, request_id=2)
 
         assert first == second == EXPECTED_FULL_TOOL_CATALOG
-        assert (token_route.call_count > lookups_after_first) is looked_up_again
+        assert lookups_after_first == 1
+        assert token_route.call_count - lookups_after_first == new_lookups
 
     async def test_concurrent_requests_keep_tenant_context_isolated(self, mcp_client, gg_api):
         """
@@ -422,7 +422,7 @@ def _reject_token(gg_api):
 class TestRejectedToken:
     @pytest.mark.parametrize(("method", "params", "extra_headers"), _CONNECT_REQUESTS)
     async def test_a_rejected_token_gets_the_challenge_on_every_connect_request(
-        self, mcp_client, gg_api, method, params, extra_headers
+        self, mcp_client, gg_api, method, params, extra_headers, caplog
     ):
         """
         GIVEN a token the GitGuardian API rejects with 401
@@ -430,11 +430,15 @@ class TestRejectedToken:
         THEN the response asks the MCP client to authenticate again, not only on tools/list
         """
         _reject_token(gg_api)
+        caplog.set_level(logging.INFO, logger="gg_api_core.oauth_proxy_auth")
 
         response = await rpc(mcp_client, method, params, headers={**mcp_headers(), **extra_headers})
 
         assert response.status_code == HTTPStatus.UNAUTHORIZED
         assert "resource_metadata=" in response.headers["www-authenticate"]
+        assert "error" in response.json()
+        rejected_events = [r for r in caplog.records if getattr(r, "oauth_step", None) == "downstream_unauthorized"]
+        assert len(rejected_events) == 1
 
     async def test_a_rejected_token_is_looked_up_once_for_a_whole_connect_sequence(self, mcp_client, gg_api):
         """

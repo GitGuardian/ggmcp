@@ -3,17 +3,18 @@
 import logging
 from abc import ABC, abstractmethod
 from collections.abc import AsyncIterator
-from contextlib import asynccontextmanager
 from enum import Enum
 from typing import Any
 
 from fastmcp import FastMCP
 from fastmcp.exceptions import ValidationError
 from fastmcp.server.dependencies import get_access_token
+from fastmcp.server.lifespan import ContextManagerLifespan, Lifespan, LifespanContextManagerFn, lifespan
 from fastmcp.tools import Tool
 from typing_extensions import override
 
-from gg_api_core.caller import Caller, CallerCache
+from gg_api_core.caller import CallerCache, CallerResult, current_caller, require_caller
+from gg_api_core.caller_failure import CallerFailure
 from gg_api_core.client import GitGuardianClient
 from gg_api_core.icons import get_gitguardian_icons
 from gg_api_core.middleware import (
@@ -47,44 +48,6 @@ class AuthenticationMode(Enum):
     # Use FastMCP OAuthProxy : declares the MCP server as a Protected Resource (RFC 9728)
     # whose Authorization Server is api.gitguardian.com
     OAUTH_PROXY = "OAUTH_PROXY"
-
-
-class StartupCallerLookupMixin:
-    """For servers that hold one token for the whole process (stdio).
-
-    Looks the caller up at startup, so the first tools/list is served from the cache.
-    """
-
-    def __init__(self, *args: Any, **kwargs: Any) -> None:
-        original_lifespan = kwargs.get("lifespan")
-        kwargs["lifespan"] = self._create_caller_lookup_lifespan(original_lifespan)
-        # Call parent __init__ in the MRO chain
-        super().__init__(*args, **kwargs)
-
-    def _create_caller_lookup_lifespan(self, original_lifespan: Any = None) -> Any:
-        """Create a lifespan context manager that looks the caller up."""
-
-        @asynccontextmanager
-        async def caller_lookup_lifespan(fastmcp: FastMCP) -> AsyncIterator[dict[str, Any]]:
-            """Lifespan context manager that looks the caller up on startup."""
-            context_result: dict[str, Any] = {}
-
-            # Call the original lifespan if provided
-            if original_lifespan:
-                async with original_lifespan(fastmcp) as original_context:
-                    context_result = original_context
-
-            try:
-                await self.get_caller()  # type: ignore[attr-defined]
-            except Exception as e:
-                logger.warning(f"Failed to fetch token scopes during startup: {str(e)}")
-                logger.warning("Some tools may not be available if scope detection fails")
-                # Continue with startup even if scope fetching fails
-
-            # Yield the context (from original lifespan if provided)
-            yield context_result
-
-        return caller_lookup_lifespan
 
 
 class AbstractGitGuardianFastMCP(FastMCP, ABC):
@@ -121,17 +84,17 @@ class AbstractGitGuardianFastMCP(FastMCP, ABC):
         """Get the personal access token for the current request"""
         pass
 
-    async def get_caller(self) -> Caller:
-        """The caller of the current request, from the per-token cache."""
-        return await self._caller_cache.resolve(self.get_personal_access_token(), self._fetch_token_info_from_api)
+    async def get_caller(self) -> CallerResult:
+        """Resolve the caller through the per-token cache."""
+        try:
+            token = self.get_personal_access_token()
+        except ValidationError as exc:
+            return CallerFailure(type(exc).__name__)
+        return await self._caller_cache.resolve(token, self._fetch_token_info_from_api)
 
     async def get_token_info(self) -> dict[str, Any]:
-        """Return the token info dictionary."""
-        return (await self.get_caller()).token_info
-
-    async def get_scopes(self) -> set[str]:
-        """Return the scopes of the current request's token."""
-        return set((await self.get_caller()).scopes)
+        """Read the message's snapshot or resolve through the server cache."""
+        return require_caller(current_caller() or await self.get_caller()).token_info
 
     async def get_client(self) -> GitGuardianClient:
         return await get_client(
@@ -187,10 +150,28 @@ class AbstractGitGuardianFastMCP(FastMCP, ABC):
         return await client.get_current_token_info()
 
 
+@lifespan
+async def _warm_caller_cache(server: FastMCP[Any]) -> AsyncIterator[None]:
+    """Warm the stdio caller cache before accepting messages."""
+    assert isinstance(server, AbstractGitGuardianFastMCP)
+    caller = await server.get_caller()
+    if isinstance(caller, CallerFailure):
+        logger.warning("Caller lookup failed during startup (%s); some tools may be unavailable", caller.error_class)
+    yield
+
+
+def _stdio_lifespan(original: Lifespan | LifespanContextManagerFn | None) -> Lifespan:
+    if original is None:
+        return _warm_caller_cache
+    if not isinstance(original, Lifespan):
+        original = ContextManagerLifespan(original)
+    return original | _warm_caller_cache
+
+
 # Concrete implementations for different authentication modes
 
 
-class GitGuardianLocalOAuthMCP(StartupCallerLookupMixin, AbstractGitGuardianFastMCP):
+class GitGuardianLocalOAuthMCP(AbstractGitGuardianFastMCP):
     """GitGuardian MCP server using local OAuth flow (stdio mode)."""
 
     authentication_mode = AuthenticationMode.LOCAL_OAUTH_FLOW
@@ -201,7 +182,7 @@ class GitGuardianLocalOAuthMCP(StartupCallerLookupMixin, AbstractGitGuardianFast
         return None
 
 
-class GitGuardianPATEnvMCP(StartupCallerLookupMixin, AbstractGitGuardianFastMCP):
+class GitGuardianPATEnvMCP(AbstractGitGuardianFastMCP):
     """GitGuardian MCP server using Personal Access Token from environment variable."""
 
     authentication_mode = AuthenticationMode.PERSONAL_ACCESS_TOKEN_ENV_VAR
@@ -273,6 +254,7 @@ def get_mcp_server(*args: Any, **kwargs: Any) -> AbstractGitGuardianFastMCP:
             "Starting GitGuardian MCP server in %s mode",
             GitGuardianLocalOAuthMCP.authentication_mode.value,
         )
+        kwargs["lifespan"] = _stdio_lifespan(kwargs.get("lifespan"))
         return GitGuardianLocalOAuthMCP(*args, **kwargs)
 
     if personal_access_token := settings.gitguardian_personal_access_token:
@@ -280,6 +262,7 @@ def get_mcp_server(*args: Any, **kwargs: Any) -> AbstractGitGuardianFastMCP:
             "Starting GitGuardian MCP server in %s mode",
             GitGuardianPATEnvMCP.authentication_mode.value,
         )
+        kwargs["lifespan"] = _stdio_lifespan(kwargs.get("lifespan"))
         return GitGuardianPATEnvMCP(*args, personal_access_token=personal_access_token, **kwargs)
 
     logger.info(

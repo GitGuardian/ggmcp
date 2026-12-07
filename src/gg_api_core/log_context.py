@@ -13,6 +13,7 @@ from urllib.parse import urlparse
 
 import httpx
 
+from gg_api_core.caller_failure import CallerLookupError
 from gg_api_core.scopes import MissingScopesError
 from gg_api_core.sentry_integration import is_expected_tool_failure
 
@@ -143,12 +144,16 @@ def _qualified_name(exc: BaseException) -> str:
     return cls.__name__ if module in ("builtins", "") else f"{module}.{cls.__name__}"
 
 
-def _find_status_error(exc: BaseException, _seen: set[int] | None = None) -> httpx.HTTPStatusError | None:
-    """Find an HTTP status error through causes and exception groups."""
+def _find_status_error(
+    exc: BaseException, _seen: set[int] | None = None
+) -> httpx.HTTPStatusError | CallerLookupError | None:
+    """Find a downstream status through causes and exception groups."""
     seen = _seen if _seen is not None else set()
     current: BaseException | None = exc
     while current is not None and id(current) not in seen:
-        if isinstance(current, httpx.HTTPStatusError):
+        if isinstance(current, httpx.HTTPStatusError) or (
+            isinstance(current, CallerLookupError) and current.status_code is not None
+        ):
             return current
         seen.add(id(current))
 
@@ -199,14 +204,15 @@ def classify_failure(exc: BaseException, *, method: str | None = None) -> dict[s
         failure["fault"] = "client" if is_expected_tool_failure(exc, method=method) else "server"
         return failure
 
-    response = status_error.response
-    status = response.status_code
+    if isinstance(status_error, httpx.HTTPStatusError):
+        status = status_error.response.status_code
+        if code := _gg_error_code(status_error.response):
+            failure["gg_error_code"] = code
+    else:
+        status = status_error.status_code
+        assert status is not None
     failure["upstream_status"] = status
     failure["fault"] = "client" if 400 <= status < 500 and status not in _SERVER_FAULT_CLIENT_CODES else "server"
-
-    code = _gg_error_code(response)
-    if code:
-        failure["gg_error_code"] = code
 
     return failure
 

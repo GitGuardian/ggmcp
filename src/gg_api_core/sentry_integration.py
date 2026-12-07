@@ -31,6 +31,7 @@ import httpx
 from fastmcp.exceptions import NotFoundError, ToolError
 from fastmcp.exceptions import ValidationError as ArgumentValidationError
 
+from .caller_failure import CallerLookupError
 from .sanitization import SENSITIVE_DATA_PLACEHOLDER, scrub_by_name, scrub_by_value, scrub_mapping
 from .scopes import MissingScopesError
 from .settings import SentrySettings
@@ -283,9 +284,9 @@ def is_expected_tool_failure(exception: BaseException, *, method: str | None = N
     # The request operation gives the lookup context independently of error wording.
     if method == "tools/call" and isinstance(root, NotFoundError):
         return True
-    if isinstance(root, httpx.HTTPStatusError):
-        status = root.response.status_code
-        return 400 <= status < 500 and status not in _UPSTREAM_TROUBLE_STATUSES
+    if isinstance(root, (httpx.HTTPStatusError, CallerLookupError)):
+        status = root.response.status_code if isinstance(root, httpx.HTTPStatusError) else root.status_code
+        return status is not None and 400 <= status < 500 and status not in _UPSTREAM_TROUBLE_STATUSES
     return type(root) is ToolError or isinstance(root, MissingScopesError)
 
 

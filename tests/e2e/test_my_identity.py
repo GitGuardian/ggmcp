@@ -13,16 +13,19 @@ MEMBER = {
 
 
 class TestGetMyIdentity:
-    async def test_the_member_and_the_token_are_described(self, mcp_client, gg_api, mock_token_scopes):
+    async def test_the_member_and_the_token_are_described(self, mcp_client, gg_api, mock_token_scopes, monkeypatch):
         """
         GIVEN a personal access token tied to a member
         WHEN get_my_identity is called
-        THEN it returns the workspace, the token's scopes, and the member's name, email and role
+        THEN it returns the workspace, token and member from a single caller lookup, even with no cache lifetime
         """
+        monkeypatch.setattr("gg_api_core.caller.FRESH_SECONDS", 0.0)
+        caller_route = mock_token_scopes()
         member_route = gg_api.get(f"/members/{TEST_MEMBER_ID}").respond(200, json=MEMBER)
 
         result = await call_tool(mcp_client, "get_my_identity", {})
 
+        assert caller_route.call_count == 1
         assert member_route.called
         assert tool_output(result) == {
             "workspace_id": 1,

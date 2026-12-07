@@ -4,11 +4,9 @@ import logging
 from typing import Any
 
 import httpx
-from fastmcp.server.dependencies import get_server
 from pydantic import BaseModel, Field
 
-from gg_api_core.client import GitGuardianClient
-from gg_api_core.mcp_server import AbstractGitGuardianFastMCP
+from gg_api_core.caller import request_token_info
 from gg_api_core.utils import get_client
 
 logger = logging.getLogger(__name__)
@@ -34,21 +32,10 @@ class GetMyIdentityResult(BaseModel):
     )
 
 
-async def _token_info(client: GitGuardianClient) -> dict[str, Any]:
-    """The token info the server caches for its scope checks, or a fresh lookup outside a server."""
-    try:
-        server = get_server()
-    except RuntimeError:
-        server = None
-    if isinstance(server, AbstractGitGuardianFastMCP):
-        return await server.get_token_info()
-    return await client.get_current_token_info()
-
-
 async def get_my_identity() -> GetMyIdentityResult:
     """Describe the caller: the workspace member the token belongs to, and the token's scopes and expiry."""
     client = await get_client()
-    token_info = await _token_info(client)
+    token_info = await request_token_info(client.get_current_token_info)
 
     token = {field: token_info.get(field) for field in _TOKEN_FIELDS}
     workspace_id = token_info.get("workspace_id")

@@ -11,12 +11,16 @@ from fastmcp import Client
 from fastmcp.tools import ToolResult
 from mcp.types import ClientCapabilities, Implementation, InitializeRequestParams, TextContent
 
-from gg_api_core.caller import Caller
-from gg_api_core.client import DownstreamUnauthorizedError
+from gg_api_core.caller import Caller, current_caller
+from gg_api_core.caller_failure import CallerFailure, CallerLookupError
 from gg_api_core.log_context import record_downstream_call, record_truncation
 from gg_api_core.logging_config import configure_logging
 from gg_api_core.mcp_server import get_mcp_server
-from gg_api_core.middleware import RequestLoggingContextMiddleware, ToolCallLoggingMiddleware
+from gg_api_core.middleware import (
+    DownstreamUnauthorizedMiddleware,
+    RequestLoggingContextMiddleware,
+    ToolCallLoggingMiddleware,
+)
 
 TOKEN_INFO = {
     "id": "tok-uuid",
@@ -54,19 +58,13 @@ class FakeServer:
 
     authentication_mode = SimpleNamespace(value="TEST")
 
-    def __init__(self, token="tok-a", token_info=None):
-        self._token = token
-        self._token_info = TOKEN_INFO if token_info is None else token_info
+    def __init__(self, caller=None):
+        self.caller = Caller(TOKEN_INFO, "miss") if caller is None else caller
         self.token_info_calls = 0
-
-    def get_personal_access_token(self):
-        return self._token
 
     async def get_caller(self):
         self.token_info_calls += 1
-        if isinstance(self._token_info, Exception):
-            raise self._token_info
-        return Caller(self._token_info, "miss")
+        return self.caller
 
 
 class TestToolCallLoggingMiddleware:
@@ -288,41 +286,51 @@ class TestRequestLoggingContextMiddleware:
         """
 
         async def call_next(ctx):
+            assert current_caller() == Caller(TOKEN_INFO, "miss")
             return "ok"
 
         monkeypatch.setattr("gg_api_core.middleware.get_http_headers", lambda: {"user-agent": "cursor/1.4.0"})
         await RequestLoggingContextMiddleware(FakeServer()).on_message(_message_ctx(session_id="sess-1"), call_next)
 
         assert structlog.contextvars.get_contextvars() == {}
+        assert current_caller() is None
 
-    @pytest.mark.parametrize(
-        ("failure", "outcome", "flagged"),
-        [(RuntimeError("API unavailable"), "error", False), (DownstreamUnauthorizedError("401"), "rejected", True)],
-        ids=["lookup-failed", "token-rejected"],
-    )
-    async def test_unresolvable_caller_identity_does_not_fail_the_message(self, monkeypatch, failure, outcome, flagged):
-        """
-        GIVEN a caller whose token lookup fails, or whose token the API rejects
-        WHEN the message is handled
-        THEN the message still runs without identity fields, the cache outcome says why,
-             and only a rejected token flags the request for the 401 challenge
-        """
+    async def test_transient_identity_failure_still_allows_scope_free_discovery(self):
         seen: dict = {}
-        flags: list[bool] = []
 
         async def call_next(ctx):
             seen.update(structlog.contextvars.get_contextvars())
             return "ok"
 
-        monkeypatch.setattr("gg_api_core.middleware.mark_downstream_unauthorized", lambda: flags.append(True))
-        server = FakeServer(token_info=failure)
-        result = await RequestLoggingContextMiddleware(server).on_message(_message_ctx(), call_next)
+        server = FakeServer(CallerFailure("ReadTimeout", transient=True))
+        result = await RequestLoggingContextMiddleware(server).on_message(
+            _message_ctx(method="prompts/list"), call_next
+        )
 
         assert result == "ok"
         assert seen["request_id"]
         assert "account_id" not in seen
-        assert seen["caller_cache"] == outcome
-        assert bool(flags) is flagged
+        assert seen["caller_cache"] == "error"
+
+    async def test_rejection_stops_dispatch_and_flags_the_request_once(self, monkeypatch, caplog):
+        flags: list[bool] = []
+        monkeypatch.setattr("gg_api_core.middleware.mark_downstream_unauthorized", lambda: flags.append(True))
+        handler = AsyncMock()
+        server = FakeServer(CallerFailure("HTTPStatusError", status_code=401))
+        auth = DownstreamUnauthorizedMiddleware()
+
+        async def authorize(ctx):
+            return await auth.on_message(ctx, handler)
+
+        with pytest.raises(CallerLookupError):
+            await RequestLoggingContextMiddleware(server).on_message(_message_ctx(method="initialize"), authorize)
+
+        handler.assert_not_called()
+        assert flags == [True]
+        (failure,) = [record for record in caplog.records if record.getMessage() == "mcp_request_failed"]
+        assert failure.upstream_status == 401
+        assert failure.fault == "client"
+        assert current_caller() is None
 
     async def test_binds_the_client_a_request_declares(self):
         """

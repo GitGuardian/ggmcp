@@ -14,6 +14,7 @@ from fastmcp.exceptions import ValidationError as FastMCPValidationError
 from sentry_sdk.transport import Transport
 
 from gg_api_core.caller import Caller
+from gg_api_core.caller_failure import CallerFailure
 from gg_api_core.client import DownstreamUnauthorizedError
 from gg_api_core.logging_config import configure_logging
 from gg_api_core.mcp_server import get_mcp_server
@@ -382,25 +383,25 @@ class TestExpectedToolFailures:
         assert span["status"] == "internal_error"
         assert span["data"]["mcp.tool.failure_kind"] == "expected"
 
-    async def test_a_token_rejected_by_the_scope_check_fails_its_span_without_a_sentry_event(self, sentry_capture):
+    @pytest.mark.parametrize("required_scopes", [[], ["incidents:read"]], ids=["unscoped", "scoped"])
+    async def test_a_rejected_caller_fails_the_tool_span_without_a_sentry_event(self, sentry_capture, required_scopes):
+        """A rejected token stops any tool call, with an expected failure on its span."""
         sentry_events, sentry_transactions = sentry_capture
-        """
-        GIVEN a token the API rejects with 401 when a tool call looks up its scopes
-        WHEN a tool that requires a scope is called
-        THEN no Sentry error event is sent, and the call's span is failed and marked expected
-        """
         mcp = get_mcp_server("Sentry rejected token test")
-        rejected = _caused_by(DownstreamUnauthorizedError("GitGuardian API returned 401"), _status_error(401))
-        mcp.get_caller = AsyncMock(side_effect=rejected)
+        lookup = AsyncMock(return_value=Caller({"scopes": ["incidents:read"]}, "miss"))
+        mcp.get_caller = lookup
 
-        @mcp.tool(name="scoped_tool", required_scopes=["incidents:read"])
+        @mcp.tool(name="scoped_tool", required_scopes=required_scopes)
         async def scoped_tool():
             return "never reached"
 
         with sentry_sdk.start_transaction(name="tool-rejected-token"):
             async with Client(mcp) as client:
+                lookup.reset_mock()
+                lookup.return_value = CallerFailure("DownstreamUnauthorizedError", status_code=401)
                 with pytest.raises(ToolError, match="Authenticate again"):
                     await client.call_tool("scoped_tool", {})
+        lookup.assert_awaited_once()
         sentry_sdk.flush()
 
         assert sentry_events == []

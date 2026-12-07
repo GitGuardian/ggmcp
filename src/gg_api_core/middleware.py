@@ -15,7 +15,9 @@ from fastmcp.server.middleware import CallNext, Middleware, MiddlewareContext
 from fastmcp.tools import Tool, ToolResult
 from typing_extensions import override
 
-from gg_api_core.client import DownstreamUnauthorizedError, caused_by_downstream_401
+from gg_api_core.caller import Caller, CallerResult, bind_caller, current_caller, require_caller
+from gg_api_core.caller_failure import CallerFailure, CallerLookupError
+from gg_api_core.client import caused_by_downstream_401
 from gg_api_core.log_context import (
     classify_failure,
     derive_caller_identity,
@@ -108,7 +110,16 @@ class RequestLoggingContextMiddleware(Middleware):
         bindings.update(_session_client_identity(context))
 
         with structlog.contextvars.bound_contextvars(**bindings):
-            with structlog.contextvars.bound_contextvars(**await self._caller_identity()):
+            caller = await self._mcp_server.get_caller()
+            identity = (
+                derive_caller_identity(caller.token_info, api_url=derive_public_api_url(get_settings().gitguardian_url))
+                if isinstance(caller, Caller)
+                else {}
+            )
+            with (
+                bind_caller(caller),
+                structlog.contextvars.bound_contextvars(**identity, caller_cache=caller.cache_outcome),
+            ):
                 return await self._traced(context, call_next)
 
     async def _traced(self, context: MiddlewareContext[Any], call_next: CallNext[Any, Any]) -> Any:
@@ -142,26 +153,6 @@ class RequestLoggingContextMiddleware(Middleware):
         )
         return result
 
-    async def _caller_identity(self) -> dict[str, Any]:
-        """Return the caller's identifiers and the cache outcome, without failing the MCP message.
-
-        A token the API rejects flags the request, so every method answers with
-        the 401 challenge, not only the ones that check scopes.
-        """
-        try:
-            caller = await self._mcp_server.get_caller()
-        except Exception as exc:
-            if caused_by_downstream_401(exc):
-                mark_downstream_unauthorized()
-                return {"caller_cache": "rejected"}
-            # No usable token, or the lookup failed with nothing cached.
-            return {"caller_cache": "error"}
-        identity = derive_caller_identity(
-            caller.token_info, api_url=derive_public_api_url(get_settings().gitguardian_url)
-        )
-        identity["caller_cache"] = caller.cache_outcome
-        return identity
-
     @override
     async def on_initialize(
         self,
@@ -180,16 +171,16 @@ class RequestLoggingContextMiddleware(Middleware):
 
 
 class DownstreamUnauthorizedMiddleware(Middleware):
-    """Flag the request when a downstream 401 surfaces, from a tool or from the scope fetch.
-
-    The exception still propagates, so clients that ignore the HTTP status
-    still get the usual error body. The ASGI middleware rewrites the status
-    to 401 based on the flag set here.
-    """
+    """Stop rejected requests and signal the HTTP layer on a downstream 401."""
 
     @override
     async def on_message(self, context: MiddlewareContext[Any], call_next: CallNext[Any, Any]) -> Any:
         try:
+            caller = current_caller()
+            # Tool dispatch makes the same check inside its logging boundary,
+            # so the refusal carries the tool name and is recorded on its span.
+            if context.method != _TOOL_CALL_METHOD and isinstance(caller, CallerFailure) and caller.status_code == 401:
+                raise CallerLookupError(caller)
             return await call_next(context)
         except Exception as exc:
             if caused_by_downstream_401(exc):
@@ -203,8 +194,8 @@ class ScopeFilteringMiddleware(Middleware):
     def __init__(self, mcp_server: "AbstractGitGuardianFastMCP"):
         self._mcp_server = mcp_server
 
-    def _missing_scopes(self, tool_name: str, scopes: set[str]) -> set[str]:
-        return self._mcp_server._tool_scopes.get(tool_name, set()) - scopes
+    async def _caller(self) -> CallerResult:
+        return current_caller() or await self._mcp_server.get_caller()
 
     @override
     async def on_list_tools(
@@ -213,15 +204,11 @@ class ScopeFilteringMiddleware(Middleware):
         call_next: CallNext[mt.ListToolsRequest, Sequence[Tool]],
     ) -> Sequence[Tool]:
         """Filter tools based on the user's API token scopes."""
-        # Get all tools from the next middleware/handler
-        all_tools = await call_next(context)
-
-        # Filter tools by scopes
-        scopes = await self._mcp_server.get_scopes()
+        scopes = require_caller(await self._caller()).scopes
         filtered_tools: list[Tool] = []
         hidden: list[str] = []
-        for tool in all_tools:
-            if self._missing_scopes(tool.name, scopes):
+        for tool in await call_next(context):
+            if self._mcp_server._tool_scopes.get(tool.name, set()) - scopes:
                 hidden.append(tool.name)
             else:
                 filtered_tools.append(tool)
@@ -245,26 +232,24 @@ class ScopeFilteringMiddleware(Middleware):
     ) -> ToolResult:
         """Refuse a call to a tool the token's scopes hide, before it runs or reaches the API.
 
-        Scopes come from the same per-token cache tools/list and the caller
-        identity lookup use, so a call adds no API request while it is warm.
         Every refusal is a ToolError, so it reaches the client as a failed tool
-        call and is logged and classified like one. A lookup failure keeps its
-        cause, so a rejected token still gets the 401 challenge.
+        call and is logged and classified like one.
         """
         tool_name = context.message.name
-        if self._mcp_server._tool_scopes.get(tool_name):
-            try:
-                scopes = await self._mcp_server.get_scopes()
-            except DownstreamUnauthorizedError as exc:
+        required = self._mcp_server._tool_scopes.get(tool_name, set())
+        caller = await self._caller()
+        if isinstance(caller, CallerFailure):
+            if caller.status_code == 401:
                 raise ToolError(
                     f"Tool '{tool_name}' was not run: the GitGuardian API rejected this token as expired, "
                     "revoked, or invalid. Authenticate again."
-                ) from exc
-            except Exception as exc:
-                raise ToolError(f"Tool '{tool_name}' was not run: this token's scopes could not be checked.") from exc
-            missing = sorted(self._missing_scopes(tool_name, scopes))
-            if missing:
-                raise MissingScopesError(tool_name, missing)
+                ) from CallerLookupError(caller)
+            if required:
+                raise ToolError(
+                    f"Tool '{tool_name}' was not run: this token's scopes could not be checked."
+                ) from CallerLookupError(caller)
+        elif missing := sorted(required - caller.scopes):
+            raise MissingScopesError(tool_name, missing)
         return await call_next(context)
 
 

@@ -13,6 +13,7 @@ from uuid import UUID
 import httpx
 from pydantic import TypeAdapter, ValidationError
 
+from gg_api_core.caller_failure import CallerLookupError
 from gg_api_core.log_context import record_downstream_call, record_downstream_wait, record_truncation
 from gg_api_core.redirects import MAX_REDIRECTS, request_following_same_origin
 from gg_api_core.request_headers import DEFAULT_USER_AGENT, build_request_headers
@@ -218,7 +219,9 @@ def caused_by_downstream_401(exc: BaseException | None) -> bool:
     seen: set[int] = set()
     current = exc
     while current is not None and id(current) not in seen:
-        if isinstance(current, DownstreamUnauthorizedError):
+        if isinstance(current, DownstreamUnauthorizedError) or (
+            isinstance(current, CallerLookupError) and current.status_code == 401
+        ):
             return True
         seen.add(id(current))
         current = current.__cause__ or current.__context__

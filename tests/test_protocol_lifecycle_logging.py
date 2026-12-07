@@ -6,6 +6,7 @@ import pytest
 import structlog
 from fastmcp import Client, FastMCP
 
+from gg_api_core.caller import Caller
 from gg_api_core.middleware import RequestLoggingContextMiddleware, ScopeFilteringMiddleware
 from tests.test_middleware import FakeServer
 
@@ -14,12 +15,8 @@ class FakeScopedServer(FakeServer):
     """A FakeServer that also answers the scope-filtering surface."""
 
     def __init__(self, scopes, tool_scopes):
-        super().__init__()
-        self._scopes = scopes
+        super().__init__(Caller({"scopes": list(scopes)}, "miss"))
         self._tool_scopes = tool_scopes
-
-    async def get_scopes(self):
-        return self._scopes
 
 
 @pytest.fixture

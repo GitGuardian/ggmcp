@@ -7,12 +7,11 @@ from urllib.parse import SplitResult, urlsplit
 
 import httpx
 from fastmcp.exceptions import ToolError
-from fastmcp.server.dependencies import get_server
 from pydantic import BaseModel, Field, model_validator
 from pydantic_core import PydanticCustomError
 
+from gg_api_core.caller import request_token_info
 from gg_api_core.client import DownstreamUnauthorizedError, GitGuardianClient
-from gg_api_core.mcp_server import AbstractGitGuardianFastMCP
 from gg_api_core.settings import get_settings
 from gg_api_core.urls import derive_public_api_url
 from gg_api_core.utils import get_client
@@ -155,21 +154,9 @@ def _parse_resource_url(url: str) -> tuple[ResourceType, int, int | None, str]:
 
 
 async def _token_workspace_id(client: GitGuardianClient) -> int | None:
-    """The caller's workspace, from the token info the server caches for its scope checks.
-
-    The scope check has already looked the token up for this call, so reading
-    the server's cache adds no API request. Outside a running server, the
-    client fetches the token info itself.
-    """
-    try:
-        server = get_server()
-    except RuntimeError:
-        server = None
-    if isinstance(server, AbstractGitGuardianFastMCP):
-        token_info = await server.get_token_info()
-    else:
-        token_info = await client.get_current_token_info()
-    workspace_id = (token_info or {}).get("workspace_id")
+    """Read the workspace from the caller snapshot shared with the scope check."""
+    token_info = await request_token_info(client.get_current_token_info)
+    workspace_id = token_info.get("workspace_id")
     return int(workspace_id) if workspace_id is not None else None
 
 
