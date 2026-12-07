@@ -138,11 +138,17 @@ def _normalize_mcp_transaction(event: Event) -> None:
         event["transaction_info"] = dict(event.get("transaction_info", {}), source="route")
 
 
-def _before_send_event(event: Event, hint: Hint) -> Event:
+def _clean_event(event: Event) -> Event:
+    """Run the cleanup both send hooks share: scrub values into a copy, then edit it in place."""
     event = _scrub_sentry_payload(event)
     _scrub_free_form_fields(event)
     _drop_request_query(event)
     _normalize_mcp_transaction(event)
+    return event
+
+
+def _before_send_event(event: Event, hint: Hint) -> Event:
+    event = _clean_event(event)
     request_id = _request_id_from_trace(event)
     if request_id:
         event.setdefault("tags", {})[_REQUEST_ID_FIELD] = request_id
@@ -160,10 +166,7 @@ def _before_send_transaction(event: Event, _hint: dict[str, Any]) -> Event:
     Scrubbing arbitrary document content by regex is unreliable, so scrub by
     drop: every mcp.request.argument.* key is removed from span data.
     """
-    event = _scrub_sentry_payload(event)
-    _scrub_free_form_fields(event)
-    _drop_request_query(event)
-    _normalize_mcp_transaction(event)
+    event = _clean_event(event)
     spans = event.get("spans")
     if not isinstance(spans, list):
         return event
