@@ -9,11 +9,11 @@ For local development, use the run_http_with_uvicorn() function instead.
 
 import logging
 
-from gg_mcp_server.server import build_http_app, get_server
+from gg_mcp_server.server import build_http_app, get_http_server
 
 logger = logging.getLogger(__name__)
 
-mcp = get_server()
+mcp = get_http_server()
 
 http_app = build_http_app(mcp)
 

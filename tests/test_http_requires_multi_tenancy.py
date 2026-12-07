@@ -5,7 +5,7 @@ from unittest.mock import patch
 
 import pytest
 
-from gg_mcp_server import run
+from gg_mcp_server import run, server
 from gg_mcp_server.server import build_http_app, build_server
 
 # The configuration that used to fail open: an HTTP port and a server-side PAT, no multi-tenancy.
@@ -73,7 +73,8 @@ class TestHttpRequiresMultiTenancy:
         """
         env = {**SHARED_IDENTITY_ENV, "MULTI_TENANCY_ENABLED": "true"}
         with patch.dict(os.environ, env, clear=True):
-            with patch("uvicorn.run") as uvicorn_run:
+            # The real, uncached build: the process-wide get_server() cache keeps the refused server.
+            with patch("uvicorn.run") as uvicorn_run, patch.object(server, "get_server", build_server):
                 with pytest.raises(RuntimeError, match="in PERSONAL_ACCESS_TOKEN_ENV_VAR mode"):
                     run.run_mcp_server()
 
@@ -86,7 +87,7 @@ class TestHttpRequiresMultiTenancy:
         THEN it refuses before building the server or binding the port
         """
         with patch.dict(os.environ, SHARED_IDENTITY_ENV, clear=True):
-            with patch("uvicorn.run") as uvicorn_run, patch.object(run, "get_server") as get_server:
+            with patch("uvicorn.run") as uvicorn_run, patch.object(server, "get_server") as get_server:
                 with pytest.raises(RuntimeError, match="MULTI_TENANCY_ENABLED=true"):
                     run.run_mcp_server()
 

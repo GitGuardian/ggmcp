@@ -89,11 +89,9 @@ def build_http_app(mcp: AbstractGitGuardianFastMCP) -> Starlette:
     requests.
 
     Raises:
-        RuntimeError: multi-tenancy is off, see :func:`require_per_request_tokens`, or the server
-            resolved a single-identity auth mode, see :func:`require_per_request_authentication_mode`.
+        RuntimeError: the server may not serve HTTP, see :func:`get_http_server`.
     """
-    require_per_request_tokens()
-    require_per_request_authentication_mode(mcp)
+    get_http_server(mcp)
     return create_streamable_http_app(
         server=mcp,
         streamable_http_path="/mcp",
@@ -126,3 +124,21 @@ def __getattr__(name: str) -> AbstractGitGuardianFastMCP:
     if name == "mcp":
         return get_server()
     raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
+
+def get_http_server(mcp: AbstractGitGuardianFastMCP | None = None) -> AbstractGitGuardianFastMCP:
+    """Return a server that may serve HTTP: the configured one unless ``mcp`` is given.
+
+    Multi-tenancy is checked before the server is built, so a misconfigured
+    process exits before any server construction; the resolved auth mode is
+    checked after.
+
+    Raises:
+        RuntimeError: multi-tenancy is off, see :func:`require_per_request_tokens`, or the server
+            resolved a single-identity auth mode, see :func:`require_per_request_authentication_mode`.
+    """
+    require_per_request_tokens()
+    if mcp is None:
+        mcp = get_server()
+    require_per_request_authentication_mode(mcp)
+    return mcp
