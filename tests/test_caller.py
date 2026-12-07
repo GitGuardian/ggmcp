@@ -180,7 +180,8 @@ class TestCallerCache:
         """
         GIVEN a lookup that fails inside the server, with neither an API status nor a network error
         WHEN the token is resolved, then resolved again during the backoff
-        THEN the first lookup logs and reports the original error with its traceback, and the replay reports nothing
+        THEN the first lookup logs and reports the original error with its traceback, the replay reports nothing,
+             and every refusal it causes says the defect is already reported
         """
         reported: list[BaseException] = []
         monkeypatch.setattr(caller_module, "capture_unexpected_error", reported.append)
@@ -195,7 +196,7 @@ class TestCallerCache:
         first = await cache.resolve("tok", lookup)
         second = await cache.resolve("tok", lookup)
 
-        assert first == second == CallerFailure("RuntimeError")
+        assert first == second == CallerFailure("RuntimeError", reported=True)
         (record,) = [r for r in caplog.records if r.getMessage() == "caller_lookup_failed"]
         assert record.levelno == logging.ERROR
         assert "_lookup_bug_origin" in "".join(traceback.format_exception(*record.exc_info))
@@ -204,6 +205,7 @@ class TestCallerCache:
             require_caller(second)
         assert "origin detail" not in str(replayed.value)
         assert replayed.value.__cause__ is None
+        assert replayed.value.reported
 
     @pytest.mark.parametrize(
         "failure", [_status_error(500), _status_error(403), _status_error(401), httpx.ConnectError("refused")]
@@ -220,9 +222,10 @@ class TestCallerCache:
         monkeypatch.setattr(caller_module, "capture_unexpected_error", reported.append)
         caplog.set_level(logging.DEBUG)
 
-        await cache.resolve("tok", FakeLookup(failure))
+        result = await cache.resolve("tok", FakeLookup(failure))
 
         assert reported == []
+        assert isinstance(result, CallerFailure) and not result.reported
         assert not [r for r in caplog.records if r.getMessage() == "caller_lookup_failed"]
         assert "details from upstream" not in caplog.text
 

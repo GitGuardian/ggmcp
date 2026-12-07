@@ -30,6 +30,7 @@ except ImportError:
 from fastmcp.exceptions import NotFoundError, ToolError
 from fastmcp.exceptions import ValidationError as ArgumentValidationError
 
+from .caller_failure import CallerLookupError
 from .downstream_errors import downstream_status
 from .sanitization import SENSITIVE_DATA_PLACEHOLDER, scrub_by_name, scrub_by_value, scrub_mapping
 from .scopes import MissingScopesError
@@ -286,6 +287,11 @@ def is_expected_tool_failure(exception: BaseException, *, method: str | None = N
     return type(root) is ToolError or isinstance(root, MissingScopesError)
 
 
+def is_reported_defect(exception: BaseException) -> bool:
+    """Whether the failure replays a caller lookup defect that was already reported to Sentry."""
+    return any(isinstance(error, CallerLookupError) and error.reported for error in _exception_chain(exception))
+
+
 def capture_unexpected_error(exception: BaseException) -> None:
     """Report a defect the server handles without raising, such as a failed caller lookup.
 
@@ -311,7 +317,9 @@ def capture_tool_failure(exception: BaseException) -> None:
     a raised exception, so span failure rates count every failure. Only an
     unexpected failure becomes a Sentry error event: an expected one is the
     API or the server correctly refusing a request, and reporting those would
-    bury the defects. An exception that does escape to MCPIntegration is the
+    bury the defects. A failure that replays a caller lookup defect is not
+    reported again: the lookup that hit it sent the event, with the traceback
+    the replay no longer has. An exception that does escape to MCPIntegration is the
     same object, which Sentry's default deduplication drops, so a failure is
     reported once.
     """
@@ -324,7 +332,7 @@ def capture_tool_failure(exception: BaseException) -> None:
             span.set_data(_MCP_TOOL_RESULT_IS_ERROR, True)
             span.set_data(_MCP_TOOL_FAILURE_KIND, "expected" if expected else "unexpected")
             span.set_status(SPANSTATUS.INTERNAL_ERROR)
-        if not expected:
+        if not expected and not is_reported_defect(exception):
             sentry_sdk.capture_exception(exception)
     except Exception as exc:
         logger.debug("Failed to report tool failure to Sentry: %s", exc)

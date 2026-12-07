@@ -8,7 +8,7 @@ from collections import OrderedDict
 from collections.abc import Awaitable, Callable, Generator
 from contextlib import contextmanager
 from contextvars import ContextVar
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Any, Literal
 
 import httpx
@@ -150,7 +150,9 @@ class CallerCache:
         except Exception as exc:
             now = self._clock()
             failure = _lookup_failure(exc)
-            _report_unexpected(exc, failure)
+            if failure.status is None and not failure.transient:
+                _report_defect(exc, failure)
+                failure = replace(failure, reported=True)
             backoff = _Backoff(failure, now + RETRY_AFTER_FAILURE_SECONDS, previous if failure.transient else None)
             self._store(key, backoff)
             return backoff.result(now)
@@ -174,15 +176,14 @@ def _lookup_failure(exc: Exception) -> CallerFailure:
     return CallerFailure(type(exc).__name__, status, transient=transient)
 
 
-def _report_unexpected(exc: Exception, failure: CallerFailure) -> None:
-    """Record where a lookup failed when neither an API status nor the network explains it.
+def _report_defect(exc: Exception, failure: CallerFailure) -> None:
+    """Report where a lookup failed when neither an API status nor the network explains it.
 
     The cache keeps only safe metadata, so this is the one place the original
-    traceback exists. It is reported once per lookup attempt; replays during the
-    backoff report nothing. An API status is already logged with the refusal, and
-    its response is not repeated here.
+    traceback exists. This lookup attempt owns the defect's one Sentry event:
+    the refusals replayed from the cached failure are logged and fail their
+    spans, without a traceback or another event. An API status is already
+    logged with each refusal, and its response is never repeated here.
     """
-    if failure.status is not None or failure.transient:
-        return
     logger.error("caller_lookup_failed", exc_info=exc, extra={"error_class": failure.error_class})
     capture_unexpected_error(exc)

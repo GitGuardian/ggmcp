@@ -458,3 +458,53 @@ class TestExpectedToolFailures:
         assert len(sentry_events) == 1
         (span,) = [span for span in sentry_transactions[0]["spans"] if span["op"] == "mcp.server"]
         assert span["data"]["mcp.tool.failure_kind"] == "unexpected"
+
+    async def test_a_caller_lookup_defect_is_one_event_however_many_calls_it_fails(self, sentry_capture, caplog):
+        """
+        GIVEN a caller lookup that fails inside the server, then two tool calls during its backoff:
+              one stopped by the scope check, one tool that reads the token info itself
+        WHEN both calls fail
+        THEN Sentry gets one event, the lookup's own error with its traceback; each call fails its
+             span as unexpected and logs a failure line without repeating the traceback
+        """
+        sentry_events, sentry_transactions = sentry_capture
+        mcp = get_mcp_server("Sentry lookup defect test")
+        mcp.get_personal_access_token = lambda: "tok-defect"
+
+        def _lookup_bug_origin() -> dict:
+            raise RuntimeError("lookup bug")
+
+        async def fetch_token_info() -> dict:
+            return _lookup_bug_origin()
+
+        mcp._fetch_token_info_from_api = fetch_token_info
+
+        @mcp.tool(name="scoped_tool", required_scopes=["incidents:read"])
+        async def scoped_tool():
+            return "never reached"
+
+        @mcp.tool(name="token_reading_tool")
+        async def token_reading_tool():
+            return await mcp.get_token_info()
+
+        caplog.set_level(logging.INFO)
+        with sentry_sdk.start_transaction(name="tool-lookup-defect"):
+            async with Client(mcp) as client:
+                with pytest.raises(ToolError, match="scopes could not be checked"):
+                    await client.call_tool("scoped_tool", {})
+                with pytest.raises(ToolError):
+                    await client.call_tool("token_reading_tool", {})
+        sentry_sdk.flush()
+
+        (event,) = sentry_events
+        (exception,) = event["exception"]["values"]
+        assert exception["type"] == "RuntimeError"
+        assert "_lookup_bug_origin" in [frame["function"] for frame in exception["stacktrace"]["frames"]]
+        spans = [span for span in sentry_transactions[0]["spans"] if span["op"] == "mcp.server"]
+        assert [span["data"]["mcp.tool.failure_kind"] for span in spans] == ["unexpected", "unexpected"]
+        assert all(span["status"] == "internal_error" for span in spans)
+        (lookup_failure,) = [r for r in caplog.records if r.getMessage() == "caller_lookup_failed"]
+        assert lookup_failure.exc_info
+        failed_calls = [r for r in caplog.records if r.getMessage() == "tool_call_failed"]
+        assert [r.tool for r in failed_calls] == ["scoped_tool", "token_reading_tool"]
+        assert not any(r.exc_info for r in failed_calls)

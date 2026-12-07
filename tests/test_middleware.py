@@ -19,7 +19,8 @@ from gg_api_core.logging_config import configure_logging
 from gg_api_core.mcp_server import get_mcp_server
 from gg_api_core.middleware import (
     DownstreamUnauthorizedMiddleware,
-    RequestLoggingContextMiddleware,
+    RequestContextMiddleware,
+    RequestLoggingMiddleware,
     ScopeFilteringMiddleware,
     ToolCallLoggingMiddleware,
 )
@@ -67,6 +68,14 @@ class FakeServer:
     async def get_caller(self):
         self.token_info_calls += 1
         return self.caller
+
+
+async def _handle(server, context, call_next):
+    """Run a message through the request-context boundary, then request logging, in the server's order."""
+    request_logging = RequestLoggingMiddleware()
+    return await RequestContextMiddleware(server).on_message(
+        context, lambda inner: request_logging.on_message(inner, call_next)
+    )
 
 
 class TestToolCallLoggingMiddleware:
@@ -235,7 +244,7 @@ class TestToolCallLoggingMiddleware:
         assert second.downstream_calls == 0
 
 
-class TestRequestLoggingContextMiddleware:
+class TestRequestContextMiddleware:
     @pytest.mark.parametrize("inbound", ["trace 123", "trace\nforged", "x" * 65, ""])
     async def test_rejects_unsafe_inbound_request_id(self, monkeypatch, inbound):
         """
@@ -250,7 +259,7 @@ class TestRequestLoggingContextMiddleware:
             return "ok"
 
         monkeypatch.setattr("gg_api_core.middleware.get_http_headers", lambda: {"x-request-id": inbound})
-        await RequestLoggingContextMiddleware(FakeServer()).on_message(_message_ctx(), call_next)
+        await RequestContextMiddleware(FakeServer()).on_message(_message_ctx(), call_next)
 
         assert seen["request_id"] != inbound
         uuid.UUID(seen["request_id"])
@@ -268,7 +277,7 @@ class TestRequestLoggingContextMiddleware:
             return "ok"
 
         monkeypatch.setattr("gg_api_core.middleware.get_http_headers", lambda: {"user-agent": "cursor/1.4.0"})
-        await RequestLoggingContextMiddleware(FakeServer()).on_message(_message_ctx(session_id="sess-1"), call_next)
+        await RequestContextMiddleware(FakeServer()).on_message(_message_ctx(session_id="sess-1"), call_next)
 
         assert seen["authentication_mode"] == "TEST"
         assert seen["account_id"] == 8
@@ -292,7 +301,7 @@ class TestRequestLoggingContextMiddleware:
             return "ok"
 
         monkeypatch.setattr("gg_api_core.middleware.get_http_headers", lambda: {"user-agent": "cursor/1.4.0"})
-        await RequestLoggingContextMiddleware(FakeServer()).on_message(_message_ctx(session_id="sess-1"), call_next)
+        await RequestContextMiddleware(FakeServer()).on_message(_message_ctx(session_id="sess-1"), call_next)
 
         assert structlog.contextvars.get_contextvars() == {}
         assert current_caller() is None
@@ -305,9 +314,7 @@ class TestRequestLoggingContextMiddleware:
             return "ok"
 
         server = FakeServer(CallerFailure("ReadTimeout", transient=True))
-        result = await RequestLoggingContextMiddleware(server).on_message(
-            _message_ctx(method="prompts/list"), call_next
-        )
+        result = await RequestContextMiddleware(server).on_message(_message_ctx(method="prompts/list"), call_next)
 
         assert result == "ok"
         assert seen["request_id"]
@@ -326,7 +333,7 @@ class TestRequestLoggingContextMiddleware:
             return await auth.on_message(ctx, lambda inner: gate.on_message(inner, handler))
 
         with pytest.raises(CallerLookupError):
-            await RequestLoggingContextMiddleware(server).on_message(_message_ctx(method="initialize"), authorize)
+            await _handle(server, _message_ctx(method="initialize"), authorize)
 
         handler.assert_not_called()
         assert flags == [True]
@@ -334,6 +341,28 @@ class TestRequestLoggingContextMiddleware:
         assert failure.upstream_status == 401
         assert failure.fault == "client"
         assert current_caller() is None
+
+    @pytest.mark.parametrize("method", ["tools/call", "tools/list", "initialize", "prompts/get"])
+    async def test_every_request_but_ping_is_bound_to_one_caller_whether_or_not_it_is_logged(self, caplog, method):
+        """
+        GIVEN any request other than ping, including tools/call, which RequestLoggingMiddleware does not log
+        WHEN the message is handled
+        THEN the caller is looked up once and bound for the handlers, whatever the logging middleware records
+        """
+        bound: list = []
+
+        async def call_next(ctx):
+            bound.append(current_caller())
+            return "ok"
+
+        server = FakeServer()
+        with caplog.at_level(logging.INFO, logger="gg_api_core.middleware"):
+            await _handle(server, _message_ctx(method=method), call_next)
+
+        assert bound == [server.caller]
+        assert server.token_info_calls == 1
+        logged = [r.mcp_method for r in caplog.records if r.getMessage() == "mcp_request"]
+        assert logged == ([] if method == "tools/call" else [method])
 
     async def test_binds_the_client_a_request_declares(self):
         """
@@ -347,9 +376,7 @@ class TestRequestLoggingContextMiddleware:
             seen.update(structlog.contextvars.get_contextvars())
             return "ok"
 
-        await RequestLoggingContextMiddleware(FakeServer()).on_message(
-            _message_ctx(client_params=_client_params()), call_next
-        )
+        await RequestContextMiddleware(FakeServer()).on_message(_message_ctx(client_params=_client_params()), call_next)
 
         assert seen["client_name"] == "claude-code"
         assert seen["client_version"] == "3.0.0"
@@ -375,9 +402,7 @@ class TestRequestLoggingContextMiddleware:
 
         server = FakeServer()
         with caplog.at_level(logging.INFO, logger="gg_api_core.middleware"):
-            result = await RequestLoggingContextMiddleware(server).on_message(
-                _message_ctx(method=method, message_type=message_type), call_next
-            )
+            result = await _handle(server, _message_ctx(method=method, message_type=message_type), call_next)
 
         assert result == "ok"
         assert seen == {}
@@ -419,3 +444,57 @@ class TestRequestLoggingContextMiddleware:
         assert list_tools["request_id"]
         assert list_tools["account_id"] == TOKEN_INFO["workspace_id"]
         assert list_tools["token_id"] == TOKEN_INFO["id"]
+
+
+class TestScopeFilteringNeedsTheBoundCaller:
+    """The scope hooks read the caller RequestContextMiddleware bound; they never look one up."""
+
+    async def test_the_rejection_check_without_a_bound_caller_fails_loudly(self):
+        server = FakeServer()
+        handler = AsyncMock()
+
+        with pytest.raises(RuntimeError, match="RequestContextMiddleware must run first"):
+            await ScopeFilteringMiddleware(server).on_message(_message_ctx(method="tools/list"), handler)
+
+        handler.assert_not_called()
+        assert server.token_info_calls == 0
+
+    async def test_the_tool_list_without_a_bound_caller_fails_loudly(self):
+        server = FakeServer()
+        server._tool_scopes = {}
+
+        with pytest.raises(RuntimeError, match="RequestContextMiddleware must run first"):
+            await ScopeFilteringMiddleware(server).on_list_tools(_message_ctx(method="tools/list"), AsyncMock())
+
+        assert server.token_info_calls == 0
+
+    async def test_a_tool_call_without_a_bound_caller_fails_loudly(self):
+        server = FakeServer()
+        server._tool_scopes = {"scoped_tool": {"scan"}}
+        handler = AsyncMock()
+
+        with pytest.raises(RuntimeError, match="RequestContextMiddleware must run first"):
+            await ScopeFilteringMiddleware(server).on_call_tool(_ctx("scoped_tool"), handler)
+
+        handler.assert_not_called()
+        assert server.token_info_calls == 0
+
+    async def test_the_real_stack_looks_up_the_caller_once_per_request(self):
+        """
+        GIVEN a server built by get_mcp_server, whose scope checks run on tools/list and tools/call
+        WHEN a client lists the tools and calls one
+        THEN each request makes exactly one caller lookup
+        """
+        mcp = get_mcp_server("Test Server")
+        mcp.get_caller = AsyncMock(return_value=Caller(TOKEN_INFO, "miss"))
+
+        @mcp.tool(name="scoped_tool", description="Tool the token can call", required_scopes=["scan"])
+        async def scoped_tool():
+            return "done"
+
+        async with Client(mcp) as client:
+            mcp.get_caller.reset_mock()
+            await client.list_tools()
+            assert mcp.get_caller.await_count == 1
+            await client.call_tool("scoped_tool", {})
+            assert mcp.get_caller.await_count == 2

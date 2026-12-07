@@ -630,9 +630,8 @@ class GitGuardianClient:
         if "params" in kwargs and kwargs["params"]:
             logger.debug(f"Request params: {kwargs['params']}")
 
-        headers = self._base_headers(privacy_mode=privacy_mode)
-
-        headers.update(kwargs.pop("headers", {}))
+        extra_headers = kwargs.pop("headers", {})
+        headers = {**self._base_headers(privacy_mode=privacy_mode), **extra_headers}
 
         max_retries = 3
         retry_count = 0
@@ -724,6 +723,8 @@ class GitGuardianClient:
                                 # Try to refresh the token and retry (only once)
                                 if retry_count == 0 and await self._refresh_token():
                                     logger.info("Token refreshed, retrying request...")
+                                    # The retry must carry the new token, not the rejected one.
+                                    headers = {**self._base_headers(privacy_mode=privacy_mode), **extra_headers}
                                     retry_count += 1
                                     continue
                                 else:

@@ -27,7 +27,12 @@ from gg_api_core.log_context import (
 from gg_api_core.oauth_proxy_auth import mark_downstream_unauthorized
 from gg_api_core.request_headers import track_tool_call
 from gg_api_core.scopes import MissingScopesError
-from gg_api_core.sentry_integration import capture_tool_failure, is_expected_tool_failure, set_sentry_request_id
+from gg_api_core.sentry_integration import (
+    capture_tool_failure,
+    is_expected_tool_failure,
+    is_reported_defect,
+    set_sentry_request_id,
+)
 from gg_api_core.settings import get_settings
 from gg_api_core.urls import derive_public_api_url
 
@@ -80,16 +85,36 @@ def _session_client_identity(context: MiddlewareContext[Any]) -> dict[str, Any]:
     return derive_client_identity(client_params.client_info, client_params.protocol_version)
 
 
-class RequestLoggingContextMiddleware(Middleware):
-    """Bind identity and correlation fields for one MCP message."""
+def _carries_caller(context: MiddlewareContext[Any]) -> bool:
+    """Whether a message is checked against its caller: every request except ping.
+
+    Notifications carry no work and a ping only keeps the connection alive.
+    This alone decides which messages get a caller, so excluding a method
+    from the logs never changes which requests are authorized.
+    """
+    return context.type == "request" and context.method != _PING_METHOD
+
+
+def _bound_caller() -> CallerResult:
+    """The caller RequestContextMiddleware bound for this message; never a second lookup."""
+    caller = current_caller()
+    if caller is None:
+        raise RuntimeError("No caller is bound for this message: RequestContextMiddleware must run first.")
+    return caller
+
+
+class RequestContextMiddleware(Middleware):
+    """Look up the caller once per request and bind it with the request's correlation fields.
+
+    Logging, the rejection check and the scope checks all read this snapshot.
+    """
 
     def __init__(self, mcp_server: "AbstractGitGuardianFastMCP"):
         self._mcp_server = mcp_server
 
     @override
     async def on_message(self, context: MiddlewareContext[Any], call_next: CallNext[Any, Any]) -> Any:
-        if context.type != "request" or context.method == _PING_METHOD:
-            # Notifications and pings are protocol plumbing, not usage.
+        if not _carries_caller(context):
             return await call_next(context)
 
         request_id = _resolve_request_id()
@@ -120,12 +145,17 @@ class RequestLoggingContextMiddleware(Middleware):
                 bind_caller(caller),
                 structlog.contextvars.bound_contextvars(**identity, caller_cache=caller.cache_outcome),
             ):
-                return await self._traced(context, call_next)
+                return await call_next(context)
 
-    async def _traced(self, context: MiddlewareContext[Any], call_next: CallNext[Any, Any]) -> Any:
-        """Emit one protocol event per non-tool MCP message."""
+
+class RequestLoggingMiddleware(Middleware):
+    """Emit one protocol event per MCP request; ToolCallLoggingMiddleware records tool calls."""
+
+    @override
+    async def on_message(self, context: MiddlewareContext[Any], call_next: CallNext[Any, Any]) -> Any:
         method = context.method
-        if method == _TOOL_CALL_METHOD:
+        if context.type != "request" or method in (_PING_METHOD, _TOOL_CALL_METHOD):
+            # Notifications and pings are protocol plumbing, not usage.
             return await call_next(context)
 
         start = time.perf_counter()
@@ -138,7 +168,7 @@ class RequestLoggingContextMiddleware(Middleware):
                     "mcp_method": method,
                     "status": "error",
                     "duration_ms": round((time.perf_counter() - start) * 1000),
-                    **classify_failure(exc, method=context.method),
+                    **classify_failure(exc, method=method),
                 },
             )
             raise
@@ -193,9 +223,6 @@ class ScopeFilteringMiddleware(Middleware):
     def __init__(self, mcp_server: "AbstractGitGuardianFastMCP"):
         self._mcp_server = mcp_server
 
-    async def _caller(self) -> CallerResult:
-        return current_caller() or await self._mcp_server.get_caller()
-
     @override
     async def on_message(self, context: MiddlewareContext[Any], call_next: CallNext[Any, Any]) -> Any:
         """Refuse every request from a token the API rejected, before any handler runs.
@@ -203,9 +230,12 @@ class ScopeFilteringMiddleware(Middleware):
         This runs for each request, including a tools/call whose parameters the
         SDK rejected before the tool hooks, where the message is not parsed. A
         tool call that names its tool is refused as a failed tool call, inside
-        the tool logging middleware, so the refusal is logged with the tool name.
+        the tool logging middleware, so the refusal is logged with the tool name;
+        any other request gets a protocol error.
         """
-        caller = current_caller()
+        if not _carries_caller(context):
+            return await call_next(context)
+        caller = _bound_caller()
         if isinstance(caller, CallerFailure) and caller.rejected:
             tool_name = getattr(context.message, "name", None) if context.method == _TOOL_CALL_METHOD else None
             if not isinstance(tool_name, str):
@@ -223,7 +253,7 @@ class ScopeFilteringMiddleware(Middleware):
         call_next: CallNext[mt.ListToolsRequest, Sequence[Tool]],
     ) -> Sequence[Tool]:
         """Filter tools based on the user's API token scopes."""
-        scopes = require_caller(await self._caller()).scopes
+        scopes = require_caller(_bound_caller()).scopes
         filtered_tools: list[Tool] = []
         hidden: list[str] = []
         for tool in await call_next(context):
@@ -256,7 +286,7 @@ class ScopeFilteringMiddleware(Middleware):
         """
         tool_name = context.message.name
         required = self._mcp_server._tool_scopes.get(tool_name, set())
-        caller = await self._caller()
+        caller = _bound_caller()
         if isinstance(caller, CallerFailure):
             if required:
                 raise ToolError(
@@ -312,7 +342,8 @@ class ToolCallLoggingMiddleware(Middleware):
                 logger.log(
                     logging.WARNING if expected else logging.ERROR,
                     "tool_call_failed",
-                    exc_info=not expected,
+                    # A replayed lookup defect was logged with its traceback once, where it happened.
+                    exc_info=not expected and not is_reported_defect(exc),
                     extra={
                         "tool": tool,
                         "status": "error",

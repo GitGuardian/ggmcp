@@ -7,7 +7,7 @@ import structlog
 from fastmcp import Client, FastMCP
 
 from gg_api_core.caller import Caller
-from gg_api_core.middleware import RequestLoggingContextMiddleware, ScopeFilteringMiddleware
+from gg_api_core.middleware import RequestContextMiddleware, RequestLoggingMiddleware, ScopeFilteringMiddleware
 from tests.test_middleware import FakeServer
 
 
@@ -22,7 +22,8 @@ class FakeScopedServer(FakeServer):
 @pytest.fixture
 def server():
     mcp = FastMCP("lifecycle")
-    mcp.add_middleware(RequestLoggingContextMiddleware(FakeServer()))
+    mcp.add_middleware(RequestContextMiddleware(FakeServer()))
+    mcp.add_middleware(RequestLoggingMiddleware())
 
     @mcp.tool
     async def visible_tool() -> str:
@@ -100,6 +101,7 @@ class TestListToolsCounts:
         """
         mcp = FastMCP("scoped")
         fake = FakeScopedServer(scopes={"scan"}, tool_scopes={"needs_incidents": {"incidents:read"}})
+        mcp.add_middleware(RequestContextMiddleware(fake))
         mcp.add_middleware(ScopeFilteringMiddleware(fake))
 
         @mcp.tool

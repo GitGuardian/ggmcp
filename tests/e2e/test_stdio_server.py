@@ -27,6 +27,7 @@ from tests.e2e.harness import (
     assert_authenticated_request,
     rpc,
     rpc_result,
+    token_info,
 )
 
 # Token the local server reads from GITGUARDIAN_PERSONAL_ACCESS_TOKEN.
@@ -237,6 +238,42 @@ class TestSingleTenantSelfHealing:
         assert route.call_count == 2
         assert seen_authorization == [f"Token {STDIO_PAT}", f"Token {STDIO_PAT}"]
         assert result.structured_content == {"incident": INCIDENT}
+
+    async def test_a_rejected_stored_token_is_replaced_before_the_client_connects(
+        self,
+        stdio_env: None,
+        gg_api: Any,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """
+        GIVEN a stored sign-in token the API rejects, and a new sign-in that yields another token
+        WHEN a stdio client connects and lists tools
+        THEN the startup lookup retries with the new token, and the client connects with every tool
+        """
+        monkeypatch.delenv("GITGUARDIAN_PERSONAL_ACCESS_TOKEN")
+        monkeypatch.setenv("ENABLE_LOCAL_OAUTH", "true")
+        sign_ins = iter(["stored-token", "new-token"])
+
+        async def sign_in(*_args: Any, **_kwargs: Any) -> str:
+            return next(sign_ins)
+
+        monkeypatch.setattr(utils, "acquire_single_tenant_token", sign_in)
+        monkeypatch.setattr(client_module, "acquire_single_tenant_token", sign_in)
+        seen_authorization: list[str] = []
+
+        def accept_only_the_new_token(request: httpx.Request) -> httpx.Response:
+            seen_authorization.append(request.headers["Authorization"])
+            if request.headers["Authorization"] != "Token new-token":
+                return httpx.Response(401, json={"detail": "Invalid API key."})
+            return httpx.Response(200, json=token_info())
+
+        gg_api.get("/api_tokens/self").mock(side_effect=accept_only_the_new_token)
+
+        async with Client(build_server()) as client:
+            tools = await client.list_tools()
+
+        assert seen_authorization == ["Token stored-token", "Token new-token"]
+        assert {tool.name for tool in tools} == EXPECTED_FULL_TOOL_CATALOG
 
 
 CONTRACT_KEYS = ("description", "inputSchema", "outputSchema", "annotations")

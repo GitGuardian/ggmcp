@@ -19,7 +19,8 @@ from gg_api_core.client import GitGuardianClient
 from gg_api_core.icons import get_gitguardian_icons
 from gg_api_core.middleware import (
     DownstreamUnauthorizedMiddleware,
-    RequestLoggingContextMiddleware,
+    RequestContextMiddleware,
+    RequestLoggingMiddleware,
     ScopeFilteringMiddleware,
     ToolCallLoggingMiddleware,
 )
@@ -70,8 +71,9 @@ class AbstractGitGuardianFastMCP(FastMCP, ABC):
         self._tool_scopes: dict[str, set[str]] = {}
         self._caller_cache = CallerCache()
 
-        # Bind request context before downstream middleware emits logs.
-        self.add_middleware(RequestLoggingContextMiddleware(self))
+        # Look up the caller once per request, before anything logs or checks it.
+        self.add_middleware(RequestContextMiddleware(self))
+        self.add_middleware(RequestLoggingMiddleware())
         # Outside ScopeFilteringMiddleware, so its refusal of a rejected token is flagged too.
         self.add_middleware(DownstreamUnauthorizedMiddleware())
         # Outside ScopeFilteringMiddleware, so a call it refuses is logged and recorded on its

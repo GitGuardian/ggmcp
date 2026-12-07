@@ -13,6 +13,8 @@ class CallerFailure:
     error_class: str
     status: DownstreamStatus | None = None
     transient: bool = False
+    # A defect already reported once, with its traceback, by the lookup that hit it.
+    reported: bool = False
 
     @property
     def rejected(self) -> bool:
@@ -36,3 +38,4 @@ class CallerLookupError(DownstreamError):
         else:
             message = f"The caller lookup failed ({failure.error_class})."
         super().__init__(message, failure.status)
+        self.reported = failure.reported
