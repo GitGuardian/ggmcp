@@ -260,7 +260,7 @@ class ScopeFilteringMiddleware(Middleware):
             except TokenInfoUnavailableError as exc:
                 # The API's state, not a defect: an expected refusal, logged but not sent
                 # to Sentry. The api_request log line keeps the API's status.
-                raise ToolError(f"Tool '{tool_name}' was not run: {exc}. Retry in a few seconds.") from None
+                raise ToolError(f"Tool '{tool_name}' was not run: {exc}.") from None
             except Exception as exc:
                 raise ToolError(f"Tool '{tool_name}' was not run: this token's scopes could not be checked.") from exc
             missing = sorted(self._missing_scopes(tool_name, scopes))

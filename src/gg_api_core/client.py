@@ -1,6 +1,7 @@
 import asyncio
 import json
 import logging
+import math
 import re
 import time
 from collections.abc import Awaitable, Sequence
@@ -149,11 +150,16 @@ _MAX_READ_TIMEOUT_RETRIES = 1
 _MAX_RETRY_AFTER_SECONDS = 10
 
 
+def retry_after_seconds(response: httpx.Response) -> int | None:
+    """The wait the API asks for in its Retry-After header, when it gives one in seconds."""
+    retry_after = response.headers.get("retry-after", "").strip()
+    return int(retry_after) if retry_after.isdigit() else None
+
+
 def _retry_delay_seconds(response: httpx.Response, attempt: int) -> float | None:
     """Seconds to wait before retrying a read, or None when it should not be retried."""
-    retry_after = response.headers.get("retry-after", "").strip()
-    if retry_after.isdigit():
-        seconds = int(retry_after)
+    seconds = retry_after_seconds(response)
+    if seconds is not None:
         return float(seconds) if seconds <= _MAX_RETRY_AFTER_SECONDS else None
     return float(2 ** (attempt - 1))
 
@@ -210,14 +216,21 @@ class DownstreamUnauthorizedError(Exception):
 
 
 class TokenInfoUnavailableError(Exception):
-    """The token's info could not be read because the API was throttling it or unavailable."""
+    """The token's info could not be read because the API was throttling requests or unavailable.
+
+    The message gives the reason and when the lookup will be tried again.
+    """
+
+    def __init__(self, reason: str, *, retry_in_seconds: float) -> None:
+        seconds = max(1, math.ceil(retry_in_seconds))
+        super().__init__(f"{reason}. Retry in {seconds} second{'' if seconds == 1 else 's'}")
 
 
 def transient_failure_reason(exc: BaseException) -> str | None:
     """Why a request failed when the failure should pass by itself, or None when it will not."""
     if isinstance(exc, httpx.HTTPStatusError):
         if exc.response.status_code == 429:
-            return "the GitGuardian API is rate limiting this token"
+            return "the GitGuardian API is rate limiting requests: too many were sent in a short time"
         if exc.response.status_code >= 500:
             return f"the GitGuardian API is unavailable ({exc.response.status_code})"
         return None

@@ -11,13 +11,19 @@ from contextlib import asynccontextmanager
 from enum import Enum
 from typing import Any
 
+import httpx
 from fastmcp import FastMCP
 from fastmcp.exceptions import ValidationError
 from fastmcp.server.dependencies import get_access_token
 from fastmcp.tools import Tool
 from typing_extensions import override
 
-from gg_api_core.client import GitGuardianClient, TokenInfoUnavailableError, transient_failure_reason
+from gg_api_core.client import (
+    GitGuardianClient,
+    TokenInfoUnavailableError,
+    retry_after_seconds,
+    transient_failure_reason,
+)
 from gg_api_core.icons import get_gitguardian_icons
 from gg_api_core.middleware import (
     DownstreamUnauthorizedMiddleware,
@@ -42,8 +48,10 @@ logger = logging.getLogger(__name__)
 _TOKEN_INFO_TTL_SECONDS = 300.0
 _TOKEN_INFO_CACHE_MAX_ENTRIES = 512
 # A lookup the API throttled or failed is not repeated for this long, so a burst of
-# calls from a throttled token makes one lookup, not one each.
+# calls from a throttled token makes one lookup, not one each. A longer Retry-After
+# from the API extends it, up to the maximum.
 _TOKEN_INFO_FAILURE_TTL_SECONDS = 10.0
+_MAX_TOKEN_INFO_FAILURE_TTL_SECONDS = 60.0
 
 
 class AuthenticationMode(Enum):
@@ -300,7 +308,7 @@ class _BearerTokenMCP(AbstractGitGuardianFastMCP):
             return cached[1]
         failure = self._token_info_failures.get(key)
         if failure is not None and failure[0] > now:
-            raise TokenInfoUnavailableError(failure[1])
+            raise TokenInfoUnavailableError(failure[1], retry_in_seconds=failure[0] - now)
 
         lookup = self._token_info_lookups.get(key)
         if lookup is None:
@@ -310,16 +318,17 @@ class _BearerTokenMCP(AbstractGitGuardianFastMCP):
             # Shielded: a request that is cancelled does not cancel the lookup others wait for.
             return await asyncio.shield(lookup)
         except Exception as exc:
-            if (reason := transient_failure_reason(exc)) is None:
+            failure = self._token_info_failures.get(key)
+            if transient_failure_reason(exc) is None or failure is None:
                 raise
-            raise TokenInfoUnavailableError(reason) from exc
+            raise TokenInfoUnavailableError(failure[1], retry_in_seconds=failure[0] - time.monotonic()) from exc
 
     async def _look_up_token_info(self, key: str) -> dict[str, Any]:
         try:
             token_info = await self._fetch_token_info_from_api()
         except Exception as exc:
             if (reason := transient_failure_reason(exc)) is not None:
-                _remember(self._token_info_failures, key, (time.monotonic() + _TOKEN_INFO_FAILURE_TTL_SECONDS, reason))
+                _remember(self._token_info_failures, key, (time.monotonic() + _failure_ttl_seconds(exc), reason))
             raise
         finally:
             self._token_info_lookups.pop(key, None)
@@ -330,6 +339,12 @@ class _BearerTokenMCP(AbstractGitGuardianFastMCP):
     @override
     async def get_scopes(self) -> set[str]:
         return set((await self.get_token_info()).get("scopes", []))
+
+
+def _failure_ttl_seconds(exc: BaseException) -> float:
+    """How long a failed lookup is remembered: the default, or the API's longer Retry-After."""
+    retry_after = retry_after_seconds(exc.response) if isinstance(exc, httpx.HTTPStatusError) else None
+    return min(max(_TOKEN_INFO_FAILURE_TTL_SECONDS, retry_after or 0), _MAX_TOKEN_INFO_FAILURE_TTL_SECONDS)
 
 
 def _remember(cache: OrderedDict[str, Any], key: str, entry: Any) -> None:

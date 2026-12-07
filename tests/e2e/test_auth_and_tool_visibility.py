@@ -379,27 +379,34 @@ class TestTokenLookupUnderLoad:
         assert all(catalog == EXPECTED_FULL_TOOL_CATALOG for catalog in catalogs)
         assert token_route.call_count == 1
 
+    @pytest.mark.parametrize(
+        ("retry_after", "wait"),
+        [pytest.param("30", "30 seconds", id="api-wait"), pytest.param("600", "60 seconds", id="capped")],
+    )
     async def test_a_throttled_lookup_refuses_calls_with_the_reason_without_asking_again(
-        self, mcp_client, gg_api, monkeypatch
+        self, mcp_client, gg_api, monkeypatch, retry_after, wait
     ):
         """
-        GIVEN the API rate limits a token's lookup of its own info
+        GIVEN the API rate limits a token's lookup of its own info and asks to wait
         WHEN the token calls a tool twice
-        THEN both calls are refused saying the token is rate limited, as expected failures with
-        no Sentry event, the tool never reaches the API, and the lookup is made once
+        THEN both calls are refused with the reason and the wait, capped at a minute, as expected
+        failures with no Sentry event; the tool never reaches the API, and the lookup is made once
         """
         sentry_reports: list[BaseException] = []
         monkeypatch.setattr("gg_api_core.sentry_integration.sentry_sdk.capture_exception", sentry_reports.append)
         token_route = gg_api.get("/api_tokens/self").respond(
             HTTPStatus.TOO_MANY_REQUESTS,
-            headers={"Retry-After": "60"},
-            json={"detail": "Request was throttled. Expected available in 60 seconds."},
+            headers={"Retry-After": retry_after},
+            json={"detail": f"Request was throttled. Expected available in {retry_after} seconds."},
         )
         incident_route = gg_api.get("/incidents/secrets/77").respond(200, json={"id": 77})
 
         for request_id in (1, 2):
             result = await call_tool(mcp_client, "get_internal_incident", {"incident_id": 77}, request_id=request_id)
-            assert "the GitGuardian API is rate limiting this token" in tool_error_text(result)
+            assert tool_error_text(result) == (
+                "Tool 'get_internal_incident' was not run: the GitGuardian API is rate limiting requests: "
+                f"too many were sent in a short time. Retry in {wait}."
+            )
 
         assert token_route.call_count == 1
         assert not incident_route.called
