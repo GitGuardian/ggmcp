@@ -7,6 +7,7 @@ import uuid
 from collections.abc import Sequence
 from typing import TYPE_CHECKING, Any
 
+import httpx
 import mcp.types as mt
 import structlog
 from fastmcp.exceptions import ToolError
@@ -287,6 +288,18 @@ def _result_shape(result: Any) -> dict[str, Any]:
     return shape
 
 
+def _loggable_error(exc: BaseException) -> str:
+    """The failure's message for logs, without the API's response text, which can echo scanned content."""
+    seen: set[int] = set()
+    current: BaseException | None = exc
+    while current is not None and id(current) not in seen:
+        if isinstance(current, httpx.HTTPStatusError):
+            return f"GitGuardian API returned {current.response.status_code} {current.response.reason_phrase}"
+        seen.add(id(current))
+        current = current.__cause__ or current.__context__
+    return str(exc)
+
+
 class ToolCallLoggingMiddleware(Middleware):
     """Log one structured event per tool invocation."""
 
@@ -315,7 +328,7 @@ class ToolCallLoggingMiddleware(Middleware):
                         "tool": tool,
                         "status": "error",
                         "failure_kind": "expected" if expected else "unexpected",
-                        "error": str(exc),
+                        "error": _loggable_error(exc),
                         "duration_ms": round((time.perf_counter() - start) * 1000),
                         **classify_failure(exc, method=_TOOL_CALL_METHOD),
                         **downstream.as_log_fields(),
