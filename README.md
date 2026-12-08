@@ -172,7 +172,7 @@ is refused with an error naming `per_page`, so an agent can correct itself.
 
 ## Development
 
-Install Python 3.13, [uv](https://docs.astral.sh/uv/), and Make, then run:
+Install [uv](https://docs.astral.sh/uv/) and Make, then run the commands below. uv installs the Python version pinned in `.python-version`.
 
 ```bash
 git clone https://github.com/GitGuardian/ggmcp.git

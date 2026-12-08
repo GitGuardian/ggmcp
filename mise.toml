@@ -1,5 +1,8 @@
+[settings]
+# Python comes from .python-version, the one pin shared with uv and CI.
+idiomatic_version_file_enable_tools = ["python"]
+
 [tools]
-python = "3.15.2"
 node = "latest"
 "pipx:commitizen" = "latest"
 "pipx:pre-commit" = "latest"
