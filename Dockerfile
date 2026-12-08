@@ -7,7 +7,7 @@
 # Base images: Uses GitGuardian's Wolfi-based Python images (Chainguard)
 # for improved security posture and minimal attack surface.
 
-FROM ghcr.io/gitguardian/wolfi/python:3.13-dev AS builder
+FROM ghcr.io/gitguardian/wolfi/python:3.14-dev AS builder
 
 # Install uv for fast package management
 COPY --from=ghcr.io/astral-sh/uv:latest /uv /usr/local/bin/uv
@@ -23,7 +23,7 @@ COPY src ./src
 RUN uv build --wheel --out-dir /dist
 
 # Production stage - Chainguard-based image with shell for build commands
-FROM ghcr.io/gitguardian/wolfi/python:3.13-shell
+FROM ghcr.io/gitguardian/wolfi/python:3.14-shell
 
 # Switch to root for package installation
 USER root
