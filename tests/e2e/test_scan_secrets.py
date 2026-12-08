@@ -80,7 +80,9 @@ class TestScanSecrets:
         ]
         assert (failure["upstream_status"], failure["level"]) == (status, level)
         if level == "error":
-            assert failure["exception_frames"]
+            assert any(frame.endswith(" in _request") for frame in failure["exception_frames"])
+        else:
+            assert "exception_frames" not in failure
         assert "exception" not in failure
 
     async def test_empty_document_list_is_rejected_without_an_api_call(self, mcp_client, gg_api, mock_token_scopes):

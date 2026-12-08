@@ -607,5 +607,5 @@ class TestOneRecordPerFailure:
         (failure,) = [r for r in caplog.records if r.levelno >= logging.ERROR]
         assert failure.getMessage() == "tool_call_failed"
         assert failure.upstream_status == 500
-        assert failure.exception_frames
+        assert any(frame.endswith(" in _request") for frame in failure.exception_frames)
         assert not any(r.exc_info for r in caplog.records)

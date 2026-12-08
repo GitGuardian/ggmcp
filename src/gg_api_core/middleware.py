@@ -3,7 +3,6 @@
 import logging
 import re
 import time
-import traceback
 import uuid
 from collections.abc import Sequence
 from typing import TYPE_CHECKING, Any
@@ -305,19 +304,10 @@ class ToolCallLoggingMiddleware(Middleware):
                 result = await call_next(context)
             except Exception as exc:
                 expected = is_expected_tool_failure(exc, method=_TOOL_CALL_METHOD)
-                failure = classify_failure(exc, method=_TOOL_CALL_METHOD)
+                failure = classify_failure(exc, method=_TOOL_CALL_METHOD, include_upstream_frames=not expected)
                 upstream_status = failure.get("upstream_status")
-                if upstream_status is None:
-                    failure["error"] = str(exc)
-                else:
-                    # An upstream exception's message can echo the API response body.
-                    failure["error"] = f"GitGuardian API returned {upstream_status}"
-                    if not expected:
-                        failure["exception_frames"] = [
-                            f"{frame.f_code.co_filename}:{lineno} in {frame.f_code.co_name}"
-                            for frame, lineno in traceback.walk_tb(exc.__traceback__)
-                        ]
 
+                # An upstream exception's message can echo the API response body.
                 logger.log(
                     logging.WARNING if expected else logging.ERROR,
                     "tool_call_failed",
@@ -326,6 +316,7 @@ class ToolCallLoggingMiddleware(Middleware):
                         "tool": tool,
                         "status": "error",
                         "failure_kind": "expected" if expected else "unexpected",
+                        "error": str(exc) if upstream_status is None else f"GitGuardian API returned {upstream_status}",
                         "duration_ms": round((time.perf_counter() - start) * 1000),
                         **failure,
                         **downstream.as_log_fields(),
