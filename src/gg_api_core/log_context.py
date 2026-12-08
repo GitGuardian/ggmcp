@@ -226,24 +226,6 @@ def _find_status_error(exc: BaseException, _seen: set[int] | None = None) -> htt
     return None
 
 
-_GG_ERROR_CODE_MAX_LENGTH = 64
-
-
-def _gg_error_code(response: httpx.Response) -> str | None:
-    """Read a bounded machine error code without logging ``detail`` prose."""
-    try:
-        body = response.json()
-    except Exception:
-        return None
-    if not isinstance(body, dict):
-        return None
-    for key in ("code", "error"):
-        value = body.get(key)
-        if isinstance(value, str) and value and len(value) <= _GG_ERROR_CODE_MAX_LENGTH:
-            return value
-    return None
-
-
 def classify_failure(exc: BaseException, *, method: str | None = None) -> dict[str, Any]:
     """Turn an exception and its request operation into status and ownership fields."""
     failure: dict[str, Any] = {"error_class": _qualified_name(exc)}
@@ -258,15 +240,9 @@ def classify_failure(exc: BaseException, *, method: str | None = None) -> dict[s
         failure["fault"] = "client" if is_expected_tool_failure(exc, method=method) else "server"
         return failure
 
-    response = status_error.response
-    status = response.status_code
+    status = status_error.response.status_code
     failure["upstream_status"] = status
     failure["fault"] = "client" if 400 <= status < 500 and status not in _SERVER_FAULT_CLIENT_CODES else "server"
-
-    code = _gg_error_code(response)
-    if code:
-        failure["gg_error_code"] = code
-
     return failure
 
 

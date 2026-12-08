@@ -3,11 +3,11 @@
 import logging
 import re
 import time
+import traceback
 import uuid
 from collections.abc import Sequence
 from typing import TYPE_CHECKING, Any
 
-import httpx
 import mcp.types as mt
 import structlog
 from fastmcp.exceptions import ToolError
@@ -288,18 +288,6 @@ def _result_shape(result: Any) -> dict[str, Any]:
     return shape
 
 
-def _loggable_error(exc: BaseException) -> str:
-    """The failure's message for logs, without the API's response text, which can echo scanned content."""
-    seen: set[int] = set()
-    current: BaseException | None = exc
-    while current is not None and id(current) not in seen:
-        if isinstance(current, httpx.HTTPStatusError):
-            return f"GitGuardian API returned {current.response.status_code} {current.response.reason_phrase}"
-        seen.add(id(current))
-        current = current.__cause__ or current.__context__
-    return str(exc)
-
-
 class ToolCallLoggingMiddleware(Middleware):
     """Log one structured event per tool invocation."""
 
@@ -316,21 +304,30 @@ class ToolCallLoggingMiddleware(Middleware):
             try:
                 result = await call_next(context)
             except Exception as exc:
-                # The one record of a failed call. An expected failure (a refusal the
-                # caller can act on) is a warning without a traceback; an unexpected one
-                # is an error and carries the traceback, logged nowhere else.
                 expected = is_expected_tool_failure(exc, method=_TOOL_CALL_METHOD)
+                failure = classify_failure(exc, method=_TOOL_CALL_METHOD)
+                upstream_status = failure.get("upstream_status")
+                if upstream_status is None:
+                    failure["error"] = str(exc)
+                else:
+                    # An upstream exception's message can echo the API response body.
+                    failure["error"] = f"GitGuardian API returned {upstream_status}"
+                    if not expected:
+                        failure["exception_frames"] = [
+                            f"{frame.f_code.co_filename}:{lineno} in {frame.f_code.co_name}"
+                            for frame, lineno in traceback.walk_tb(exc.__traceback__)
+                        ]
+
                 logger.log(
                     logging.WARNING if expected else logging.ERROR,
                     "tool_call_failed",
-                    exc_info=not expected,
+                    exc_info=not expected and upstream_status is None,
                     extra={
                         "tool": tool,
                         "status": "error",
                         "failure_kind": "expected" if expected else "unexpected",
-                        "error": _loggable_error(exc),
                         "duration_ms": round((time.perf_counter() - start) * 1000),
-                        **classify_failure(exc, method=_TOOL_CALL_METHOD),
+                        **failure,
                         **downstream.as_log_fields(),
                     },
                 )

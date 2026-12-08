@@ -596,18 +596,16 @@ class TestOneRecordPerFailure:
         assert (failed.levelno, failed.failure_kind, failed.fault) == (logging.WARNING, "expected", "client")
         assert [r.getMessage() for r in caplog.records if r.levelno >= logging.ERROR] == []
 
-    async def test_an_unexpected_failure_logs_one_traceback(
+    async def test_an_upstream_500_logs_one_error_with_stack_frames(
         self, mcp_client, gg_api, mock_token_scopes, no_retry_delay, caplog
     ):
-        """
-        GIVEN the API failing get_internal_incident with a 500 on every retry
-        WHEN the tool is called
-        THEN exactly one record carries the traceback: the tool_call_failed error
-        """
         gg_api.get("/incidents/secrets/77").respond(500, json={"detail": "boom"})
 
         with caplog.at_level(logging.WARNING):
             await call_tool(mcp_client, "get_internal_incident", {"incident_id": 77})
 
-        with_traceback = [r for r in caplog.records if r.exc_info]
-        assert [(r.getMessage(), r.levelno) for r in with_traceback] == [("tool_call_failed", logging.ERROR)]
+        (failure,) = [r for r in caplog.records if r.levelno >= logging.ERROR]
+        assert failure.getMessage() == "tool_call_failed"
+        assert failure.upstream_status == 500
+        assert failure.exception_frames
+        assert not any(r.exc_info for r in caplog.records)

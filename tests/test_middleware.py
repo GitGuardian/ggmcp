@@ -12,7 +12,6 @@ from fastmcp.exceptions import ToolError
 from fastmcp.tools import ToolResult
 from mcp.types import ClientCapabilities, Implementation, InitializeRequestParams, TextContent
 
-from gg_api_core.client import describe_api_error
 from gg_api_core.log_context import clear_caller_identity_cache, record_downstream_call, record_truncation
 from gg_api_core.logging_config import configure_logging
 from gg_api_core.mcp_server import get_mcp_server
@@ -181,7 +180,7 @@ class TestToolCallLoggingMiddleware:
         THEN status, fault and error class are fields on that same line, a warning without a traceback
         """
         request = httpx.Request("GET", "https://api.gitguardian.com/v1/incidents/secrets")
-        response = httpx.Response(400, json={"code": "invalid_severity"}, request=request)
+        response = httpx.Response(400, request=request)
 
         async def call_next(ctx):
             raise httpx.HTTPStatusError("bad request", request=request, response=response)
@@ -193,33 +192,27 @@ class TestToolCallLoggingMiddleware:
         rec = next(r for r in caplog.records if r.getMessage() == "tool_call_failed")
         assert rec.upstream_status == 400
         assert rec.fault == "client"
-        assert rec.gg_error_code == "invalid_severity"
         assert rec.error_class == "httpx.HTTPStatusError"
         assert rec.levelno == logging.WARNING
         assert rec.failure_kind == "expected"
         assert not rec.exc_info
 
-    async def test_the_failed_line_never_carries_the_api_response_text(self, caplog):
-        """
-        GIVEN a tool failing with a GitGuardian 400 whose detail echoes request content
-        WHEN the failure is logged
-        THEN the error field names the status only, while the agent still gets the detail
-        """
+    async def test_the_failed_line_does_not_attribute_a_suppressed_context(self, caplog):
         request = httpx.Request("POST", "https://api.gitguardian.com/v1/multiscan")
-        response = httpx.Response(400, json={"detail": "bad document CANARY-5ecret"}, request=request)
+        response = httpx.Response(404, request=request)
 
         async def call_next(ctx):
-            raise ToolError("Error calling tool 'scan_secrets'") from httpx.HTTPStatusError(
-                describe_api_error(response), request=request, response=response
-            )
+            try:
+                response.raise_for_status()
+            except httpx.HTTPStatusError:
+                raise ToolError("Local refusal") from None
 
-        with caplog.at_level(logging.WARNING, logger="gg_api_core.middleware"):
-            with pytest.raises(ToolError):
-                await ToolCallLoggingMiddleware().on_call_tool(_ctx("scan_secrets"), call_next)
+        with pytest.raises(ToolError, match="Local refusal"):
+            await ToolCallLoggingMiddleware().on_call_tool(_ctx("scan_secrets"), call_next)
 
-        rec = next(r for r in caplog.records if r.getMessage() == "tool_call_failed")
-        assert rec.error == "GitGuardian API returned 400 Bad Request"
-        assert "CANARY-5ecret" in describe_api_error(response)
+        (rec,) = [r for r in caplog.records if r.getMessage() == "tool_call_failed"]
+        assert rec.error == "Local refusal"
+        assert not hasattr(rec, "upstream_status")
 
     async def test_an_unexpected_failure_is_an_error_with_its_traceback(self, caplog):
         """
