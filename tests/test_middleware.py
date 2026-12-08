@@ -8,6 +8,7 @@ import httpx
 import pytest
 import structlog
 from fastmcp import Client
+from fastmcp.exceptions import ToolError
 from fastmcp.tools import ToolResult
 from mcp.types import ClientCapabilities, Implementation, InitializeRequestParams, TextContent
 
@@ -179,7 +180,7 @@ class TestToolCallLoggingMiddleware:
         THEN status, fault and error class are fields on that same line, a warning without a traceback
         """
         request = httpx.Request("GET", "https://api.gitguardian.com/v1/incidents/secrets")
-        response = httpx.Response(400, json={"code": "invalid_severity"}, request=request)
+        response = httpx.Response(400, request=request)
 
         async def call_next(ctx):
             raise httpx.HTTPStatusError("bad request", request=request, response=response)
@@ -191,11 +192,27 @@ class TestToolCallLoggingMiddleware:
         rec = next(r for r in caplog.records if r.getMessage() == "tool_call_failed")
         assert rec.upstream_status == 400
         assert rec.fault == "client"
-        assert rec.gg_error_code == "invalid_severity"
         assert rec.error_class == "httpx.HTTPStatusError"
         assert rec.levelno == logging.WARNING
         assert rec.failure_kind == "expected"
         assert not rec.exc_info
+
+    async def test_the_failed_line_does_not_attribute_a_suppressed_context(self, caplog):
+        request = httpx.Request("POST", "https://api.gitguardian.com/v1/multiscan")
+        response = httpx.Response(404, request=request)
+
+        async def call_next(ctx):
+            try:
+                response.raise_for_status()
+            except httpx.HTTPStatusError:
+                raise ToolError("Local refusal") from None
+
+        with pytest.raises(ToolError, match="Local refusal"):
+            await ToolCallLoggingMiddleware().on_call_tool(_ctx("scan_secrets"), call_next)
+
+        (rec,) = [r for r in caplog.records if r.getMessage() == "tool_call_failed"]
+        assert rec.error == "Local refusal"
+        assert not hasattr(rec, "upstream_status")
 
     async def test_an_unexpected_failure_is_an_error_with_its_traceback(self, caplog):
         """

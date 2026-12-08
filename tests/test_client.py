@@ -1,3 +1,5 @@
+import contextlib
+import json
 import os
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -139,6 +141,47 @@ class TestGitGuardianClient:
         assert [r.levelno for r in records] == [logging.WARNING]
         assert "400" in records[0].getMessage()
         assert not records[0].exc_info
+
+    @pytest.mark.parametrize(
+        ("status_code", "body"),
+        [
+            (200, b'[{"policy_breaks":[{"matches":[{"type":"password","match":"CANARY-5ecret"}]}]}]'),
+            (200, b"not json CANARY-5ecret"),
+            (400, b'{"detail":"rejected CANARY-5ecret"}'),
+        ],
+        ids=["scan-response", "non-json", "http-error"],
+    )
+    async def test_response_bodies_are_never_logged(self, client, mock_httpx_client, caplog, status_code, body):
+        """
+        GIVEN an API response whose body holds a detected secret
+        WHEN the client handles it with DEBUG logging on
+        THEN no log record contains the body, and the status is still logged
+        """
+        import logging
+
+        mock_response = MagicMock()
+        mock_response.next_request = None
+        mock_response.status_code = status_code
+        mock_response.reason_phrase = "Bad Request"
+        mock_response.content = body
+        mock_response.text = body.decode()
+        mock_response.json.side_effect = lambda: json.loads(body)
+        if status_code >= 400:
+            mock_response.raise_for_status.side_effect = httpx.HTTPStatusError(
+                str(status_code), request=MagicMock(), response=mock_response
+            )
+        async_client_instance = AsyncMock()
+        async_client_instance.__aenter__.return_value = mock_httpx_client
+        mock_httpx_client.request = AsyncMock(return_value=mock_response)
+
+        with patch("httpx.AsyncClient", return_value=async_client_instance):
+            with caplog.at_level(logging.DEBUG, logger="gg_api_core.client"):
+                with contextlib.suppress(httpx.HTTPStatusError, json.JSONDecodeError):
+                    await client._request("POST", "/multiscan")
+
+        messages = [r.getMessage() for r in caplog.records]
+        assert not [m for m in messages if "CANARY-5ecret" in m]
+        assert any(str(status_code) in m for m in messages)
 
     @pytest.mark.asyncio
     async def test_create_honeytoken(self, client):

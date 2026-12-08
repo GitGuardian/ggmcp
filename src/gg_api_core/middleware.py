@@ -303,21 +303,22 @@ class ToolCallLoggingMiddleware(Middleware):
             try:
                 result = await call_next(context)
             except Exception as exc:
-                # The one record of a failed call. An expected failure (a refusal the
-                # caller can act on) is a warning without a traceback; an unexpected one
-                # is an error and carries the traceback, logged nowhere else.
                 expected = is_expected_tool_failure(exc, method=_TOOL_CALL_METHOD)
+                failure = classify_failure(exc, method=_TOOL_CALL_METHOD, include_upstream_frames=not expected)
+                upstream_status = failure.get("upstream_status")
+
+                # An upstream exception's message can echo the API response body.
                 logger.log(
                     logging.WARNING if expected else logging.ERROR,
                     "tool_call_failed",
-                    exc_info=not expected,
+                    exc_info=not expected and upstream_status is None,
                     extra={
                         "tool": tool,
                         "status": "error",
                         "failure_kind": "expected" if expected else "unexpected",
-                        "error": str(exc),
+                        "error": str(exc) if upstream_status is None else f"GitGuardian API returned {upstream_status}",
                         "duration_ms": round((time.perf_counter() - start) * 1000),
-                        **classify_failure(exc, method=_TOOL_CALL_METHOD),
+                        **failure,
                         **downstream.as_log_fields(),
                     },
                 )

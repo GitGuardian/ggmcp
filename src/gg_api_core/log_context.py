@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import logging
 import time
+import traceback
 from collections import OrderedDict
 from collections.abc import Awaitable, Callable, Iterable, Iterator
 from contextlib import contextmanager
@@ -226,26 +227,10 @@ def _find_status_error(exc: BaseException, _seen: set[int] | None = None) -> htt
     return None
 
 
-_GG_ERROR_CODE_MAX_LENGTH = 64
-
-
-def _gg_error_code(response: httpx.Response) -> str | None:
-    """Read a bounded machine error code without logging ``detail`` prose."""
-    try:
-        body = response.json()
-    except Exception:
-        return None
-    if not isinstance(body, dict):
-        return None
-    for key in ("code", "error"):
-        value = body.get(key)
-        if isinstance(value, str) and value and len(value) <= _GG_ERROR_CODE_MAX_LENGTH:
-            return value
-    return None
-
-
-def classify_failure(exc: BaseException, *, method: str | None = None) -> dict[str, Any]:
-    """Turn an exception and its request operation into status and ownership fields."""
+def classify_failure(
+    exc: BaseException, *, method: str | None = None, include_upstream_frames: bool = False
+) -> dict[str, Any]:
+    """Return status, ownership and optionally safe upstream stack locations for logs."""
     failure: dict[str, Any] = {"error_class": _qualified_name(exc)}
     if isinstance(exc, MissingScopesError):
         failure["missing_scopes"] = exc.missing_scopes
@@ -258,15 +243,15 @@ def classify_failure(exc: BaseException, *, method: str | None = None) -> dict[s
         failure["fault"] = "client" if is_expected_tool_failure(exc, method=method) else "server"
         return failure
 
-    response = status_error.response
-    status = response.status_code
+    status = status_error.response.status_code
     failure["upstream_status"] = status
     failure["fault"] = "client" if 400 <= status < 500 and status not in _SERVER_FAULT_CLIENT_CODES else "server"
-
-    code = _gg_error_code(response)
-    if code:
-        failure["gg_error_code"] = code
-
+    if include_upstream_frames:
+        # Keep the upstream failure site without rendering messages, source lines or locals.
+        failure["exception_frames"] = [
+            f"{frame.f_code.co_filename}:{lineno} in {frame.f_code.co_name}"
+            for frame, lineno in traceback.walk_tb(status_error.__traceback__ or exc.__traceback__)
+        ]
     return failure
 
 

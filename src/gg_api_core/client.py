@@ -672,19 +672,8 @@ class GitGuardianClient:
                         retried=retry_count > 0,
                     )
 
-                # Log detailed response information
-
-                # Never log response bodies when privacy mode is disabled.
-                if privacy_mode and response.content:
-                    try:
-                        # Limit content length for logging
-                        content_str = response.content.decode()
-                        if len(content_str) > 500:
-                            logger.debug(f"Response content (truncated): {content_str[:500]}...")
-                        else:
-                            logger.debug(f"Response content: {content_str}")
-                    except UnicodeDecodeError:
-                        logger.debug("Response content could not be decoded as UTF-8")
+                # Never log response bodies: scan responses carry detected secret values.
+                logger.debug(f"Response status: {response.status_code} ({len(response.content)} bytes)")
 
                 if (
                     method.upper() == "GET"
@@ -716,8 +705,6 @@ class GitGuardianClient:
                     return response.json()
                 except json.JSONDecodeError as e:
                     logger.warning(f"Failed to parse JSON response: {str(e)}")
-                    if privacy_mode:
-                        logger.debug(f"Raw response content: {response.content!r}")
                     raise
 
             except httpx.HTTPStatusError as e:
@@ -762,8 +749,6 @@ class GitGuardianClient:
                     logger.warning(
                         f"GitGuardian API returned {e.response.status_code} {e.response.reason_phrase} for {url}"
                     )
-                if privacy_mode:
-                    logger.debug(f"Error response content: {e.response.text}")
                 if e.response.status_code == 401:
                     raise DownstreamUnauthorizedError(f"GitGuardian API returned 401 for {url}") from e
                 # Same exception type, so status checks and failure classification are

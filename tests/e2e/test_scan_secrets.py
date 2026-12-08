@@ -4,8 +4,12 @@ Pins the /multiscan wire contract (documents pass through verbatim, results
 come back untouched) and the input-validation and crash behavior around it.
 """
 
+import json
+from http import HTTPStatus
+
 import pytest
 
+from gg_api_core.logging_config import configure_logging
 from tests.e2e.harness import call_tool, sent_body, tool_error_text, tool_output
 
 SCAN_RESULT = {
@@ -43,6 +47,43 @@ class TestScanSecrets:
         assert route.called
         assert sent_body(route) == documents
         assert tool_output(result) == {"scan_results": results}
+
+    @pytest.mark.parametrize(
+        ("status", "fields", "level"),
+        [
+            pytest.param(HTTPStatus.BAD_REQUEST, ("detail", "code"), "warning", id="refusal"),
+            pytest.param(HTTPStatus.BAD_REQUEST, ("error",), "warning", id="error-field"),
+            pytest.param(HTTPStatus.TOO_MANY_REQUESTS, ("detail",), "error", id="rate-limit"),
+        ],
+    )
+    async def test_scan_error_body_stays_out_of_debug_logs(
+        self, mcp_client, gg_api, mock_token_scopes, capsys, status, fields, level
+    ):
+        marker = "scan-response-canary"
+        configure_logging(log_level="DEBUG", log_format="json")
+        gg_api.post("/multiscan").respond(status, json=dict.fromkeys(fields, marker))
+
+        result = await call_tool(mcp_client, "scan_secrets", {"documents": [{"document": marker}]})
+
+        error_text = tool_error_text(result)
+        if status == HTTPStatus.BAD_REQUEST:
+            assert marker in error_text
+        else:
+            assert "Rate limited by upstream API" in error_text
+
+        stderr = capsys.readouterr().err
+        assert marker not in stderr
+        (failure,) = [
+            record
+            for line in stderr.splitlines()
+            if line.startswith("{") and (record := json.loads(line))["event"] == "tool_call_failed"
+        ]
+        assert (failure["upstream_status"], failure["level"]) == (status, level)
+        if level == "error":
+            assert any(frame.endswith(" in _request") for frame in failure["exception_frames"])
+        else:
+            assert "exception_frames" not in failure
+        assert "exception" not in failure
 
     async def test_empty_document_list_is_rejected_without_an_api_call(self, mcp_client, gg_api, mock_token_scopes):
         """
