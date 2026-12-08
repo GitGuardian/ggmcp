@@ -1,11 +1,10 @@
-"""Request identity, downstream timing, and failure fields for logs."""
+"""Request identity and downstream timing for logs."""
 
 from __future__ import annotations
 
 import hashlib
 import logging
 import time
-import traceback
 from collections import OrderedDict
 from collections.abc import Awaitable, Callable, Iterable, Iterator
 from contextlib import contextmanager
@@ -14,14 +13,8 @@ from dataclasses import dataclass, field
 from typing import Any
 from urllib.parse import urlparse
 
-import httpx
-
-from gg_api_core.scopes import MissingScopesError
-from gg_api_core.sentry_integration import is_expected_tool_failure
-
 __all__ = [
     "DownstreamStats",
-    "classify_failure",
     "clear_caller_identity_cache",
     "derive_caller_identity",
     "derive_client_identity",
@@ -192,67 +185,6 @@ def record_truncation() -> None:
     stats = _downstream_stats.get()
     if stats is not None:
         stats.truncated = True
-
-
-_SERVER_FAULT_CLIENT_CODES = frozenset({408, 429})
-
-
-def _qualified_name(exc: BaseException) -> str:
-    cls = type(exc)
-    module = getattr(cls, "__module__", "")
-    return cls.__name__ if module in ("builtins", "") else f"{module}.{cls.__name__}"
-
-
-def _find_status_error(exc: BaseException, _seen: set[int] | None = None) -> httpx.HTTPStatusError | None:
-    """Find an HTTP status error through causes and exception groups."""
-    seen = _seen if _seen is not None else set()
-    current: BaseException | None = exc
-    while current is not None and id(current) not in seen:
-        if isinstance(current, httpx.HTTPStatusError):
-            return current
-        seen.add(id(current))
-
-        if isinstance(current, BaseExceptionGroup):
-            for nested in current.exceptions:
-                found = _find_status_error(nested, seen)
-                if found is not None:
-                    return found
-
-        if current.__cause__ is not None:
-            current = current.__cause__
-        elif current.__suppress_context__:
-            current = None
-        else:
-            current = current.__context__
-    return None
-
-
-def classify_failure(
-    exc: BaseException, *, method: str | None = None, include_upstream_frames: bool = False
-) -> dict[str, Any]:
-    """Return status, ownership and optionally safe upstream stack locations for logs."""
-    failure: dict[str, Any] = {"error_class": _qualified_name(exc)}
-    if isinstance(exc, MissingScopesError):
-        failure["missing_scopes"] = exc.missing_scopes
-
-    status_error = _find_status_error(exc)
-    if status_error is None:
-        # No HTTP status anywhere in the chain. Invalid arguments, a deliberate refusal
-        # and missing scopes are the caller's to fix, the same failures Sentry counts as
-        # expected; a bug in our code, a timeout or a refused redirect is ours.
-        failure["fault"] = "client" if is_expected_tool_failure(exc, method=method) else "server"
-        return failure
-
-    status = status_error.response.status_code
-    failure["upstream_status"] = status
-    failure["fault"] = "client" if 400 <= status < 500 and status not in _SERVER_FAULT_CLIENT_CODES else "server"
-    if include_upstream_frames:
-        # Keep the upstream failure site without rendering messages, source lines or locals.
-        failure["exception_frames"] = [
-            f"{frame.f_code.co_filename}:{lineno} in {frame.f_code.co_name}"
-            for frame, lineno in traceback.walk_tb(status_error.__traceback__ or exc.__traceback__)
-        ]
-    return failure
 
 
 def derive_client_identity(client_info: Any, protocol_version: Any = None) -> dict[str, Any]:

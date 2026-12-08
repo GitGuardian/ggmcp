@@ -356,6 +356,27 @@ class TestRequestLoggingContextMiddleware:
         assert seen["client_version"] == "3.0.0"
         assert seen["protocol_version"] == "2026-07-28"
 
+    async def test_a_failed_request_keeps_the_site_of_an_upstream_server_fault(self, caplog):
+        """
+        GIVEN a non-tool request that fails on an upstream 500
+        WHEN the middleware logs the failure
+        THEN mcp_request_failed carries the upstream status and the frame sites of the failure
+        """
+        request = httpx.Request("GET", "https://api.gitguardian.com/v1/sources")
+        upstream = httpx.HTTPStatusError("error", request=request, response=httpx.Response(500, request=request))
+
+        async def call_next(ctx):
+            raise upstream
+
+        with caplog.at_level(logging.WARNING, logger="gg_api_core.middleware"), pytest.raises(httpx.HTTPStatusError):
+            await RequestLoggingContextMiddleware(FakeServer()).on_message(
+                _message_ctx(method="resources/list"), call_next
+            )
+
+        (rec,) = [r for r in caplog.records if r.getMessage() == "mcp_request_failed"]
+        assert (rec.upstream_status, rec.fault) == (500, "server")
+        assert any(frame.endswith(" in call_next") for frame in rec.exception_frames)
+
     @pytest.mark.parametrize(
         ("method", "message_type"),
         [

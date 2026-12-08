@@ -172,6 +172,11 @@ class TestRejectedTokenNoise:
         [
             pytest.param("mcp.shared.jsonrpc_dispatcher", RuntimeError("bug"), id="real-error-same-logger"),
             pytest.param("gg_api_core.middleware", _rejected_token(), id="rejected-token-from-another-logger"),
+            pytest.param(
+                "mcp.shared.jsonrpc_dispatcher",
+                ExceptionGroup("Task group failed", [_rejected_token(), RuntimeError("bug")]),
+                id="rejected-token-grouped-with-a-real-error",
+            ),
         ],
     )
     def test_any_other_error_keeps_its_level(self, capsys, logger_name, exception):

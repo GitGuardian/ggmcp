@@ -9,22 +9,13 @@ import pytest
 import sentry_sdk
 import structlog
 from fastmcp import Client
-from fastmcp.exceptions import ToolError
-from fastmcp.exceptions import ValidationError as FastMCPValidationError
+from fastmcp.exceptions import NotFoundError, ToolError
 from sentry_sdk.transport import Transport
 
 from gg_api_core.client import DownstreamUnauthorizedError
 from gg_api_core.logging_config import configure_logging
 from gg_api_core.mcp_server import get_mcp_server
-from gg_api_core.model_arguments import ToolBodyError
-from gg_api_core.redirects import CrossOriginRedirectError
-from gg_api_core.scopes import MissingScopesError
-from gg_api_core.sentry_integration import (
-    _MAX_SCRUB_DEPTH,
-    _scrub_sentry_payload,
-    init_sentry,
-    is_expected_tool_failure,
-)
+from gg_api_core.sentry_integration import _MAX_SCRUB_DEPTH, _scrub_sentry_payload, init_sentry
 
 
 class _CollectingTransport(Transport):
@@ -346,67 +337,7 @@ def _caused_by(outer: BaseException, cause: BaseException) -> BaseException:
     return outer
 
 
-def _raised_from_none(outer: BaseException, context: BaseException) -> BaseException:
-    """``raise outer from None`` while handling ``context``: the context is kept but severed."""
-    outer.__context__ = context
-    outer.__suppress_context__ = True
-    return outer
-
-
-class TestExpectedToolFailures:
-    @pytest.mark.parametrize(
-        "exception",
-        [
-            pytest.param(_caused_by(ToolError("Error calling tool"), _status_error(404)), id="api-404"),
-            pytest.param(_caused_by(ToolError("Error calling tool"), _status_error(409)), id="api-409"),
-            pytest.param(_caused_by(ToolError("Error calling tool"), _status_error(403)), id="api-403"),
-            pytest.param(_caused_by(ToolError("Error calling tool"), _status_error(400)), id="api-400"),
-            pytest.param(
-                _caused_by(ToolError("x"), _caused_by(DownstreamUnauthorizedError("401"), _status_error(401))),
-                id="expired-token",
-            ),
-            pytest.param(
-                FastMCPValidationError("Invalid arguments for tool 'get_internal_incident'"), id="bad-arguments"
-            ),
-            pytest.param(ToolError("No honeytoken was created: ..."), id="deliberate-refusal"),
-            pytest.param(MissingScopesError("assign_incident", ["incidents:write"]), id="missing-scopes"),
-            pytest.param(
-                _raised_from_none(ToolError("Provide a valid absolute GitGuardian HTTP(S) URL"), ValueError("port")),
-                id="refusal-raised-from-none",
-            ),
-        ],
-    )
-    def test_a_refusal_the_caller_can_act_on_is_expected(self, exception):
-        assert is_expected_tool_failure(exception) is True
-
-    @pytest.mark.parametrize(
-        "exception",
-        [
-            pytest.param(_caused_by(ToolError("Error calling tool"), _status_error(500)), id="api-500"),
-            pytest.param(_caused_by(ToolError("Error calling tool"), _status_error(503)), id="api-503"),
-            pytest.param(_caused_by(ToolError("Error calling tool"), _status_error(429)), id="rate-limited"),
-            pytest.param(_caused_by(ToolError("Error calling tool"), _status_error(408)), id="api-timeout"),
-            pytest.param(_caused_by(ToolError("Error calling tool"), RuntimeError("bug")), id="bug"),
-            pytest.param(
-                _caused_by(ToolError("Error calling tool"), ValueError("dictionary update sequence element #0")),
-                id="value-error-bug",
-            ),
-            pytest.param(
-                _caused_by(ToolError("Error calling tool"), httpx.ReadTimeout("timed out")), id="transport-timeout"
-            ),
-            pytest.param(
-                _caused_by(ToolError("Error calling tool"), CrossOriginRedirectError("redirected")),
-                id="cross-origin-redirect",
-            ),
-            pytest.param(_caused_by(ToolBodyError("bad response shape"), ValueError("x")), id="response-parsing"),
-            pytest.param(
-                _raised_from_none(ValueError("bug"), _status_error(404)), id="bug-raised-from-none-over-a-404"
-            ),
-        ],
-    )
-    def test_a_defect_or_an_upstream_failure_is_unexpected(self, exception):
-        assert is_expected_tool_failure(exception) is False
-
+class TestToolFailureReporting:
     async def test_an_api_refusal_fails_its_span_without_a_sentry_event(self, sentry_capture):
         sentry_events, sentry_transactions = sentry_capture
         """
@@ -486,7 +417,8 @@ class TestExpectedToolFailures:
         assert span["status"] == "internal_error"
         assert span["data"]["mcp.tool.failure_kind"] == "expected"
 
-    async def test_a_crash_is_reported_and_marked_unexpected(self, sentry_capture):
+    @pytest.mark.parametrize("crash", ["defect", "mixed-group", "tool-body-not-found"])
+    async def test_a_crash_is_reported_and_marked_unexpected(self, sentry_capture, caplog, crash):
         sentry_events, sentry_transactions = sentry_capture
         """
         GIVEN a real MCP tool that crashes
@@ -499,6 +431,10 @@ class TestExpectedToolFailures:
 
         @mcp.tool(name="crashing_tool")
         async def crashing_tool():
+            if crash == "mixed-group":
+                raise ExceptionGroup("Task group failed", [_status_error(400), KeyError("results")])
+            if crash == "tool-body-not-found":
+                raise NotFoundError("Internal dependency missing")
             raise KeyError("results")
 
         with sentry_sdk.start_transaction(name="tool-crash"):
@@ -507,6 +443,8 @@ class TestExpectedToolFailures:
                     await client.call_tool("crashing_tool", {})
         sentry_sdk.flush()
 
+        (failed,) = [record for record in caplog.records if record.getMessage() == "tool_call_failed"]
+        assert (failed.levelno, failed.failure_kind, failed.fault) == (logging.ERROR, "unexpected", "server")
         assert len(sentry_events) == 1
         (span,) = [span for span in sentry_transactions[0]["spans"] if span["op"] == "mcp.server"]
-        assert span["data"]["mcp.tool.failure_kind"] == "unexpected"
+        assert span["data"]["mcp.tool.failure_kind"] == failed.failure_kind

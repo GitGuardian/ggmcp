@@ -15,17 +15,13 @@ from fastmcp.server.middleware import CallNext, Middleware, MiddlewareContext
 from fastmcp.tools import Tool, ToolResult
 from typing_extensions import override
 
-from gg_api_core.client import DownstreamUnauthorizedError, caused_by_downstream_401
-from gg_api_core.log_context import (
-    classify_failure,
-    derive_client_identity,
-    resolve_caller_identity,
-    track_downstream_calls,
-)
+from gg_api_core.client import DownstreamUnauthorizedError
+from gg_api_core.failures import classify_failure
+from gg_api_core.log_context import derive_client_identity, resolve_caller_identity, track_downstream_calls
 from gg_api_core.oauth_proxy_auth import mark_downstream_unauthorized
 from gg_api_core.request_headers import track_tool_call
 from gg_api_core.scopes import MissingScopesError
-from gg_api_core.sentry_integration import capture_tool_failure, is_expected_tool_failure, set_sentry_request_id
+from gg_api_core.sentry_integration import capture_tool_failure, set_sentry_request_id
 from gg_api_core.settings import get_settings
 from gg_api_core.urls import derive_public_api_url
 
@@ -127,7 +123,7 @@ class RequestLoggingContextMiddleware(Middleware):
                     "mcp_method": method,
                     "status": "error",
                     "duration_ms": round((time.perf_counter() - start) * 1000),
-                    **classify_failure(exc, method=context.method),
+                    **classify_failure(exc).as_log_fields(),
                 },
             )
             raise
@@ -189,7 +185,7 @@ class DownstreamUnauthorizedMiddleware(Middleware):
         try:
             return await call_next(context)
         except Exception as exc:
-            if caused_by_downstream_401(exc):
+            if classify_failure(exc).requires_reauthentication:
                 mark_downstream_unauthorized()
             raise
 
@@ -303,26 +299,24 @@ class ToolCallLoggingMiddleware(Middleware):
             try:
                 result = await call_next(context)
             except Exception as exc:
-                expected = is_expected_tool_failure(exc, method=_TOOL_CALL_METHOD)
-                failure = classify_failure(exc, method=_TOOL_CALL_METHOD, include_upstream_frames=not expected)
-                upstream_status = failure.get("upstream_status")
+                failure = classify_failure(exc)
+                upstream_status = failure.upstream_status
 
                 # An upstream exception's message can echo the API response body.
                 logger.log(
-                    logging.WARNING if expected else logging.ERROR,
+                    logging.WARNING if failure.expected else logging.ERROR,
                     "tool_call_failed",
-                    exc_info=not expected and upstream_status is None,
+                    exc_info=not failure.expected and upstream_status is None,
                     extra={
                         "tool": tool,
                         "status": "error",
-                        "failure_kind": "expected" if expected else "unexpected",
                         "error": str(exc) if upstream_status is None else f"GitGuardian API returned {upstream_status}",
                         "duration_ms": round((time.perf_counter() - start) * 1000),
-                        **failure,
+                        **failure.as_log_fields(),
                         **downstream.as_log_fields(),
                     },
                 )
-                capture_tool_failure(exc)
+                capture_tool_failure(exc, failure)
                 raise
 
             logger.info(

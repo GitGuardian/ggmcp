@@ -7,8 +7,10 @@ from http import HTTPStatus
 
 import httpx
 import pytest
+from mcp.types import METHOD_NOT_FOUND
 
-from tests.e2e.harness import call_tool, rpc, tool_error_text, tool_output
+from gg_api_core.client import DownstreamUnauthorizedError, GitGuardianClient
+from tests.e2e.harness import call_tool, mcp_headers, rpc, rpc_result, tool_error_text, tool_output
 
 INCIDENT = {"id": 77, "status": "TRIGGERED"}
 
@@ -414,6 +416,36 @@ class TestDownstreamUnauthorizedBridge:
         assert response.status_code == HTTPStatus.UNAUTHORIZED
         assert "www-authenticate" in response.headers
 
+    @pytest.mark.parametrize("grouped", [False, True], ids=["suppressed-401", "401-and-defect"])
+    async def test_an_independent_defect_keeps_the_normal_mcp_error_response(
+        self, mcp_client, mock_token_scopes, monkeypatch, caplog, grouped
+    ):
+        """
+        GIVEN a tool that fails on a defect, after suppressing a rejected token or alongside one in a group
+        WHEN the tool is called
+        THEN the client gets the usual error result without a 401 challenge, and tool_call_failed is a server fault
+        """
+
+        async def fail(self, **kwargs):
+            rejected = DownstreamUnauthorizedError("Upstream rejected the token")
+            defect = RuntimeError("An independent tool defect")
+            if grouped:
+                raise ExceptionGroup("Two independent failures", [rejected, defect])
+            try:
+                raise rejected
+            except DownstreamUnauthorizedError:
+                raise defect from None
+
+        monkeypatch.setattr(GitGuardianClient, "list_sources", fail)
+
+        response = await rpc(mcp_client, "tools/call", {"name": "list_sources", "arguments": {}})
+
+        assert response.status_code == HTTPStatus.OK
+        assert "www-authenticate" not in response.headers
+        assert response.json()["result"]["isError"] is True
+        (failure,) = [record for record in caplog.records if record.getMessage() == "tool_call_failed"]
+        assert (failure.fault, failure.failure_kind) == ("server", "unexpected")
+
     async def test_the_oauth_proxy_challenge_still_names_its_metadata(self, mcp_client, gg_api, mock_token_scopes):
         """
         GIVEN the OAuth proxy deployment and a token the API rejects
@@ -504,6 +536,49 @@ class TestRedirects:
 
         assert "redirect" in tool_error_text(result).lower()
         assert not collector.called
+
+
+async def test_disabled_listen_is_a_caller_refusal(mcp_client, mock_token_scopes, caplog):
+    """
+    GIVEN a server with subscriptions/listen disabled
+    WHEN a client opens a listen stream
+    THEN it gets METHOD_NOT_FOUND, mcp_request_failed records a client fault, and the server still lists its tools
+    """
+    method = "subscriptions/listen"
+    version = "2026-07-28"
+    params = {
+        "notifications": {"toolsListChanged": True},
+        "_meta": {
+            "io.modelcontextprotocol/clientCapabilities": {},
+            "io.modelcontextprotocol/protocolVersion": version,
+        },
+    }
+    headers = {**mcp_headers(), "MCP-Protocol-Version": version, "MCP-Method": method}
+
+    response = await rpc(mcp_client, method, params, headers=headers)
+
+    assert response.status_code == HTTPStatus.NOT_FOUND
+    assert response.json()["error"]["code"] == METHOD_NOT_FOUND
+    (failed,) = [record for record in caplog.records if record.getMessage() == "mcp_request_failed"]
+    assert (failed.mcp_method, failed.fault, failed.failure_kind) == (method, "client", "expected")
+    assert "list_sources" in {tool["name"] for tool in rpc_result(await rpc(mcp_client, "tools/list", {}))["tools"]}
+
+
+@pytest.mark.parametrize(
+    ("method", "params"),
+    [("resources/read", {"uri": "gitguardian://missing"}), ("prompts/get", {"name": "missing"})],
+)
+async def test_an_unknown_resource_or_prompt_is_a_caller_refusal(mcp_client, mock_token_scopes, caplog, method, params):
+    """
+    GIVEN a server that registers no resources or prompts
+    WHEN a client reads a resource or gets a prompt
+    THEN it gets an error, and mcp_request_failed records a client fault
+    """
+    response = await rpc(mcp_client, method, params)
+
+    assert "error" in response.json()
+    (failed,) = [record for record in caplog.records if record.getMessage() == "mcp_request_failed"]
+    assert (failed.mcp_method, failed.fault, failed.failure_kind) == (method, "client", "expected")
 
 
 class TestOneRecordPerFailure:

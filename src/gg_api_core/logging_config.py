@@ -9,7 +9,8 @@ import structlog
 from starlette.requests import ClientDisconnect
 from structlog.types import EventDict, Processor, WrappedLogger
 
-from gg_api_core.client import DownstreamUnauthorizedError, caused_by_downstream_401
+from gg_api_core.client import DownstreamUnauthorizedError
+from gg_api_core.failures import classify_failure, qualified_name
 from gg_api_core.sanitization import scrub_by_name, scrub_by_value
 from gg_api_core.version import APP_VERSION
 
@@ -69,7 +70,7 @@ def _demote_client_disconnects(record: logging.LogRecord) -> bool:
 # The MCP SDK logs an ERROR with a traceback each time a client sends an expired or
 # revoked token. That is not a server error, and mcp_request_failed already logs it,
 # so this filter drops the SDK's record (LOG_LEVEL=DEBUG keeps it, as a WARNING).
-# A different exception raised while handling such a token is still logged, as a WARNING.
+# Wrapped token rejections are kept at WARNING so their failure site is visible.
 _REJECTED_TOKEN_LOGGERS = frozenset({"mcp.server.runner", "mcp.shared.jsonrpc_dispatcher"})
 
 
@@ -79,7 +80,8 @@ def _drop_rejected_tokens(record: logging.LogRecord) -> bool:
         record.levelno >= logging.ERROR
         and record.name in _REJECTED_TOKEN_LOGGERS
         and record.exc_info
-        and caused_by_downstream_401(record.exc_info[1])
+        and record.exc_info[1] is not None
+        and classify_failure(record.exc_info[1]).requires_reauthentication
     ):
         rejected_token_itself = isinstance(record.exc_info[1], DownstreamUnauthorizedError)
         if rejected_token_itself and not logging.getLogger().isEnabledFor(logging.DEBUG):
@@ -112,9 +114,7 @@ def _add_exception_cls(logger: WrappedLogger, method_name: str, event_dict: Even
     exc = sys.exc_info() if exc_info is True else exc_info
     exc_type = exc[0] if isinstance(exc, tuple) else type(exc)
     if exc_type is not None:
-        module = getattr(exc_type, "__module__", "")
-        name = getattr(exc_type, "__name__", str(exc_type))
-        event_dict["exception_cls"] = name if module in ("builtins", "") else f"{module}.{name}"
+        event_dict["exception_cls"] = qualified_name(exc_type)
     return event_dict
 
 

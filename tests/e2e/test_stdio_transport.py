@@ -17,11 +17,13 @@ from typing import Any, Iterator, override
 import pytest
 from fastmcp import Client
 from fastmcp.client.transports import StdioTransport
+from fastmcp.exceptions import ToolError
 
 from tests.e2e.harness import token_info
 
 STDIO_PAT = "stdio-subprocess-pat"
 READ_TIMEOUT = 5
+REFUSAL_DETAIL = "synthetic-private-upstream-detail"
 
 INCIDENT: dict[str, Any] = {"id": 77, "status": "TRIGGERED"}
 
@@ -47,11 +49,9 @@ class _FakeGitGuardianApi(BaseHTTPRequestHandler):
             }
         )
         body = self.payloads.get(path)
-        if body is None:
-            self.send_error(404)
-            return
-        payload = json.dumps(body).encode()
-        self.send_response(200)
+        status = 200 if body is not None else 404
+        payload = json.dumps(body if body is not None else {"detail": REFUSAL_DETAIL}).encode()
+        self.send_response(status)
         self.send_header("Content-Type", "application/json")
         self.send_header("Content-Length", str(len(payload)))
         self.end_headers()
@@ -86,8 +86,8 @@ async def test_installed_stdio_entrypoint_serves_gitguardian_tools(
     GIVEN the installed gg-mcp-server entrypoint, an environment PAT, and a
           local fake GitGuardian API
     WHEN a real MCP client calls get_internal_incident over stdio
-    THEN the incident is returned, every upstream request carries the expected
-         headers, and the PAT is not logged
+    THEN the incident is returned, a missing incident is a caller refusal, and
+         neither the PAT nor the upstream refusal text reaches the logs
     """
     isolated_home = tmp_path / "home"
     isolated_home.mkdir()
@@ -118,6 +118,8 @@ async def test_installed_stdio_entrypoint_serves_gitguardian_tools(
             "get_internal_incident",
             {"incident_id": 77},
         )
+        with pytest.raises(ToolError, match=REFUSAL_DETAIL):
+            await client.call_tool("get_internal_incident", {"incident_id": 78})
 
     assert result.structured_content == {"incident": INCIDENT}
 
@@ -126,6 +128,7 @@ async def test_installed_stdio_entrypoint_serves_gitguardian_tools(
         f"{API_PREFIX}/api_tokens/self",  # startup scope discovery
         f"{API_PREFIX}/api_tokens/self",  # caller identity for log enrichment
         f"{API_PREFIX}/incidents/secrets/77",
+        f"{API_PREFIX}/incidents/secrets/78",
     ]
     assert {request["authorization"] for request in api_requests} == {f"Token {STDIO_PAT}"}
     assert {request["privacy_mode"] for request in api_requests} == {"true"}
@@ -133,4 +136,12 @@ async def test_installed_stdio_entrypoint_serves_gitguardian_tools(
         request["user_agent"] is not None and "transport=stdio" in request["user_agent"] for request in api_requests
     )
 
-    assert STDIO_PAT not in stderr_log.read_text()
+    stderr = stderr_log.read_text()
+    assert STDIO_PAT not in stderr
+    assert REFUSAL_DETAIL not in stderr
+    (failed,) = [
+        record
+        for line in stderr.splitlines()
+        if line.startswith("{") and (record := json.loads(line))["event"] == "tool_call_failed"
+    ]
+    assert (failed["upstream_status"], failed["fault"], failed["failure_kind"]) == (404, "client", "expected")
