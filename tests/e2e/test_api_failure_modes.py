@@ -7,10 +7,12 @@ from http import HTTPStatus
 
 import httpx
 import pytest
+import sentry_sdk
 from mcp.types import METHOD_NOT_FOUND
 
 from gg_api_core.client import DownstreamUnauthorizedError, GitGuardianClient
 from tests.e2e.harness import call_tool, mcp_headers, rpc, rpc_result, tool_error_text, tool_output
+from tests.test_sentry_logging import sentry_capture as sentry_capture
 
 INCIDENT = {"id": 77, "status": "TRIGGERED"}
 
@@ -568,17 +570,23 @@ async def test_disabled_listen_is_a_caller_refusal(mcp_client, mock_token_scopes
     ("method", "params"),
     [("resources/read", {"uri": "gitguardian://missing"}), ("prompts/get", {"name": "missing"})],
 )
-async def test_an_unknown_resource_or_prompt_is_a_caller_refusal(mcp_client, mock_token_scopes, caplog, method, params):
+async def test_an_unknown_resource_or_prompt_is_a_caller_refusal(
+    sentry_capture, mcp_client, mock_token_scopes, caplog, method, params
+):
     """
     GIVEN a server that registers no resources or prompts
     WHEN a client reads a resource or gets a prompt
-    THEN it gets an error, and mcp_request_failed records a client fault
+    THEN it gets an error, mcp_request_failed records a client fault, and Sentry gets no error event
     """
+    events, _ = sentry_capture
+
     response = await rpc(mcp_client, method, params)
+    sentry_sdk.flush()
 
     assert "error" in response.json()
     (failed,) = [record for record in caplog.records if record.getMessage() == "mcp_request_failed"]
     assert (failed.mcp_method, failed.fault, failed.failure_kind) == (method, "client", "expected")
+    assert events == []
 
 
 class TestOneRecordPerFailure:

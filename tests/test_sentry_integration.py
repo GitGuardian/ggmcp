@@ -5,6 +5,7 @@ import sys
 from pathlib import Path
 
 import pytest
+from fastmcp.exceptions import ToolError
 
 from gg_api_core.sanitization import SENSITIVE_DATA_PLACEHOLDER
 from gg_api_core.sentry_integration import _before_send_event, _before_send_transaction
@@ -228,3 +229,21 @@ def test_other_transaction_names_are_preserved(before_send):
     event = {"transaction": "http://worker-a:8000/register", "transaction_info": {"source": "custom"}}
 
     assert before_send(event, {}) == event
+
+
+@pytest.mark.parametrize(
+    ("exception", "sent"),
+    [(ToolError("An ignore reason is required"), False), (RuntimeError("Defect"), True)],
+    ids=["refusal", "defect"],
+)
+def test_only_an_unexpected_failure_becomes_an_error_event(exception, sent):
+    """
+    GIVEN an error event for a caller refusal or for a defect
+    WHEN Sentry prepares the event for transport
+    THEN the refusal is dropped and the defect is sent
+    """
+    event = {"exception": {"values": [{"type": type(exception).__name__, "value": str(exception)}]}}
+
+    outgoing = _before_send_event(event, {"exc_info": (type(exception), exception, None)})
+
+    assert (outgoing is not None) is sent

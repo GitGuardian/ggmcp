@@ -27,7 +27,7 @@ except ImportError:
     SPANSTATUS = None
     LoggingIntegration = None
 
-from .failures import Failure
+from .failures import Failure, classify_failure
 from .sanitization import SENSITIVE_DATA_PLACEHOLDER, scrub_by_name, scrub_by_value, scrub_mapping
 from .settings import SentrySettings
 from .version import APP_VERSION
@@ -163,7 +163,12 @@ def _clean_event(event: Event) -> Event:
     return event
 
 
-def _before_send_event(event: Event, hint: Hint) -> Event:
+def _before_send_event(event: Event, hint: Hint) -> Event | None:
+    exc_info = hint.get("exc_info")
+    if exc_info is not None and exc_info[1] is not None and classify_failure(exc_info[1]).expected:
+        # A refusal is the server answering correctly. Only a defect becomes a Sentry error,
+        # whether capture_tool_failure or MCPIntegration reports it.
+        return None
     event = _clean_event(event)
     request_id = _request_id_from_trace(event)
     if request_id:
