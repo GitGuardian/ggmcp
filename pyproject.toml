@@ -41,7 +41,7 @@ dependencies = [
     "pydantic-settings~=2.9",
     "structlog~=26.1",
     "uvicorn~=0.34",
-    "gunicorn~=23.0",
+    "gunicorn~=27.0",
 ]
 
 [project.optional-dependencies]
