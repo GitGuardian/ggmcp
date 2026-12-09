@@ -3,6 +3,14 @@
   "extends": ["config:recommended"],
   "minimumReleaseAge": "14 days",
   "automerge": false,
+  "packageRules": [
+    {
+      "description": "Bump .python-version and the image base together; CI fails while they differ.",
+      "matchManagers": ["pyenv", "dockerfile"],
+      "matchDepNames": ["python", "ghcr.io/gitguardian/wolfi/python"],
+      "groupName": "python"
+    }
+  ],
   "lockFileMaintenance": {
     "enabled": true,
     "schedule": ["before 8am on monday"]

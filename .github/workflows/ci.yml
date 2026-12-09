@@ -17,15 +17,24 @@ jobs:
     steps:
       - uses: actions/checkout@v7
 
-      - name: Set up Python
-        uses: actions/setup-python@v7
-        with:
-          python-version-file: .python-version
-
       - name: Install uv
         uses: astral-sh/setup-uv@v10.3.3
         with:
           enable-cache: true
+
+      # .python-version is the dev and CI interpreter. The shipped image, the newest
+      # tested version and the classifiers must move with it in the same change.
+      - name: Check Python version pins agree
+        run: |
+          pin=$(cat .python-version)
+          fail=0
+          newest=$(sed -nE 's/^ *python-version: \[.*"([0-9.]+)"\]$/\1/p' .github/workflows/ci.yml)
+          [ "$newest" = "$pin" ] || { echo "::error::Test matrix ends at '$newest', .python-version is $pin"; fail=1; }
+          for tag in $(sed -nE 's|^FROM ghcr\.io/gitguardian/wolfi/python:([0-9.]+)-.*|\1|p' Dockerfile); do
+            [ "$tag" = "$pin" ] || { echo "::error::Dockerfile uses Python $tag, .python-version is $pin"; fail=1; }
+          done
+          grep -q "Python :: $pin\"" pyproject.toml || { echo "::error::No classifier for Python $pin"; fail=1; }
+          exit $fail
 
       # Guards PRs that change dependencies without relocking. Also detects, but
       # cannot prevent, a missed uv.lock bump from the extra-file in
@@ -50,11 +59,6 @@ jobs:
 
     steps:
       - uses: actions/checkout@v7
-
-      - name: Set up Python
-        uses: actions/setup-python@v7
-        with:
-          python-version-file: .python-version
 
       - name: Install uv
         uses: astral-sh/setup-uv@v10.3.3

@@ -1,5 +1,5 @@
 [settings]
-# Python comes from .python-version, the one pin shared with uv and CI.
+# Python comes from .python-version, the dev and CI interpreter shared with uv.
 idiomatic_version_file_enable_tools = ["python"]
 
 [tools]
