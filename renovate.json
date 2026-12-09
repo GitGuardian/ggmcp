@@ -5,7 +5,7 @@
   "automerge": false,
   "packageRules": [
     {
-      "description": "Bump .python-version and the image base together; CI fails while they differ.",
+      "description": "Bump .python-version and the image base in one PR. Add the new version to the CI test matrix and the classifiers by hand: the pin check in CI fails until they match.",
       "matchManagers": ["pyenv", "dockerfile"],
       "matchDepNames": ["python", "ghcr.io/gitguardian/wolfi/python"],
       "groupName": "python"

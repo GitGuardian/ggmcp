@@ -9,6 +9,11 @@ on:
 permissions:
   contents: read
 
+# uv-managed CPython builds only: the runner's system Python would otherwise satisfy
+# .python-version and silently change with the runner image.
+env:
+  UV_PYTHON_PREFERENCE: only-managed
+
 jobs:
   lint:
     runs-on: ubuntu-latest
@@ -30,7 +35,9 @@ jobs:
           fail=0
           newest=$(sed -nE 's/^ *python-version: \[.*"([0-9.]+)"\]$/\1/p' .github/workflows/ci.yml)
           [ "$newest" = "$pin" ] || { echo "::error::Test matrix ends at '$newest', .python-version is $pin"; fail=1; }
-          for tag in $(sed -nE 's|^FROM ghcr\.io/gitguardian/wolfi/python:([0-9.]+)-.*|\1|p' Dockerfile); do
+          tags=$(sed -nE 's|^FROM ghcr\.io/gitguardian/wolfi/python:([0-9.]+)-.*|\1|p' Dockerfile)
+          [ -n "$tags" ] || { echo "::error::No wolfi Python base image found in the Dockerfile"; fail=1; }
+          for tag in $tags; do
             [ "$tag" = "$pin" ] || { echo "::error::Dockerfile uses Python $tag, .python-version is $pin"; fail=1; }
           done
           grep -q "Python :: $pin\"" pyproject.toml || { echo "::error::No classifier for Python $pin"; fail=1; }

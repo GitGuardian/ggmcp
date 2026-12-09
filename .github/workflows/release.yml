@@ -13,6 +13,11 @@ concurrency:
   group: release-${{ github.ref }}
   cancel-in-progress: false
 
+# uv-managed CPython builds only: the runner's system Python would otherwise satisfy
+# .python-version and silently change with the runner image.
+env:
+  UV_PYTHON_PREFERENCE: only-managed
+
 jobs:
   release-please:
     runs-on: ubuntu-latest
