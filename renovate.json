@@ -3,14 +3,6 @@
   "extends": ["config:recommended"],
   "minimumReleaseAge": "14 days",
   "automerge": false,
-  "packageRules": [
-    {
-      "description": "Bump .python-version and the image base in one PR. Add the new version to the CI test matrix and the classifiers by hand: the pin check in CI fails until they match.",
-      "matchManagers": ["pyenv", "dockerfile"],
-      "matchDepNames": ["python", "ghcr.io/gitguardian/wolfi/python"],
-      "groupName": "python"
-    }
-  ],
   "lockFileMaintenance": {
     "enabled": true,
     "schedule": ["before 8am on monday"]
