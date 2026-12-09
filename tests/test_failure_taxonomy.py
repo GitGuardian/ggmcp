@@ -98,6 +98,18 @@ def test_a_server_defect_beats_an_api_400_in_the_same_group():
     assert failure.as_log_fields()["fault"] == "server"
 
 
+def test_a_group_of_api_answers_reports_the_one_behind_its_verdict():
+    """
+    GIVEN an exception group holding an API 404 followed by an API 500
+    WHEN the failure is classified
+    THEN it is a server fault that reports the 500, not the 404 seen first
+    """
+    failure = classify_failure(ExceptionGroup("Two upstream failures", [_status_error(404), _status_error(500)]))
+
+    assert not failure.expected
+    assert failure.upstream_status == 500
+
+
 def test_a_suppressed_401_does_not_trigger_reauthentication():
     """
     GIVEN a refusal raised from None while a rejected token was being handled

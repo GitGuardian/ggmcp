@@ -185,10 +185,13 @@ def classify_failure(exception: BaseException) -> Failure:
     A branch follows an exception through those it was raised from. Each member of an
     exception group starts its own branch, so a sibling's refusal cannot mask a defect.
     The upstream status and missing scopes come from every visible exception instead, so
-    a verdict cut short by nesting still withholds upstream text.
+    a verdict cut short by nesting still withholds upstream text. Of several API answers,
+    the worst is reported, so a server fault's status and frame sites are its own.
     """
     visible = list(_visible_exceptions(exception))
-    upstream = next((error for error in visible if isinstance(error, httpx.HTTPStatusError)), None)
+    upstream = max(
+        (error for error in visible if isinstance(error, httpx.HTTPStatusError)), key=lambda e: _end([e]), default=None
+    )
     return Failure(
         outcome=_Outcome.REFUSAL if _dispatch_refusal(exception) else _branch(exception, 0, {}),
         error_class=qualified_name(type(exception)),
