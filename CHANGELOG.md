@@ -1,5 +1,15 @@
 # Changelog
 
+## [1.0.1](https://github.com/GitGuardian/ggmcp/compare/v1.0.0...v1.0.1) (2026-12-09)
+
+
+### Bug Fixes
+
+* **client:** never log API response bodies ([#294](https://github.com/GitGuardian/ggmcp/issues/294)) ([6294efa](https://github.com/GitGuardian/ggmcp/commit/6294efa707b2b7313a50bd925327ed9179c9329e))
+* **deps:** update dependency gunicorn to v27 ([#287](https://github.com/GitGuardian/ggmcp/issues/287)) ([3cadaff](https://github.com/GitGuardian/ggmcp/commit/3cadaff5cfb47d20a6dc188cfad9608681647e56))
+* **http:** refuse to serve HTTP under a server-wide identity ([#295](https://github.com/GitGuardian/ggmcp/issues/295)) ([f3c38d1](https://github.com/GitGuardian/ggmcp/commit/f3c38d187677ad316d4e89420015168fbc3feee0))
+* **sentry:** drop MCP tool arguments from the trace context ([#292](https://github.com/GitGuardian/ggmcp/issues/292)) ([6c0bd46](https://github.com/GitGuardian/ggmcp/commit/6c0bd46d04aeff6683774626c2092c03b93a1920))
+
 ## [1.0.0](https://github.com/GitGuardian/ggmcp/compare/v0.10.0...v1.0.0) (2026-12-04)
 
 
