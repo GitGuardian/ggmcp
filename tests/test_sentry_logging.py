@@ -10,79 +10,12 @@ import sentry_sdk
 import structlog
 from fastmcp import Client
 from fastmcp.exceptions import NotFoundError, ToolError
-from sentry_sdk.transport import Transport
 
 from gg_api_core.client import DownstreamUnauthorizedError
 from gg_api_core.logging_config import configure_logging
 from gg_api_core.mcp_server import get_mcp_server
-from gg_api_core.sentry_integration import _MAX_SCRUB_DEPTH, _scrub_sentry_payload, init_sentry
-
-
-class _CollectingTransport(Transport):
-    """Keep captured Sentry events and transactions in memory."""
-
-    def __init__(self, events: list[dict], transactions: list[dict]):
-        super().__init__()
-        self._events = events
-        self._transactions = transactions
-
-    def capture_envelope(self, envelope) -> None:
-        event = envelope.get_event()
-        if event is not None:
-            self._events.append(event)
-        transaction = envelope.get_transaction_event()
-        if transaction is not None:
-            self._transactions.append(transaction)
-
-
-def _init_local_sentry(monkeypatch, events: list[dict], transactions: list[dict]) -> None:
-    """Initialize the production Sentry configuration with a local transport."""
-    real_init = sentry_sdk.init
-
-    def init_with_local_transport(**kwargs):
-        return real_init(**kwargs, transport=_CollectingTransport(events, transactions))
-
-    monkeypatch.setattr(sentry_sdk, "init", init_with_local_transport)
-    monkeypatch.setenv("SENTRY_DSN", "https://public@localhost/1")
-    assert init_sentry() is True
-
-
-@pytest.fixture
-def sentry_transactions(monkeypatch):
-    """Initialize production Sentry with full trace sampling and a local transport."""
-    transactions: list[dict] = []
-    monkeypatch.setenv("SENTRY_TRACES_SAMPLE_RATE", "1.0")
-    _init_local_sentry(monkeypatch, [], transactions)
-    try:
-        yield transactions
-    finally:
-        sentry_sdk.get_global_scope().set_client(None)
-
-
-@pytest.fixture
-def sentry_capture(monkeypatch):
-    """Initialize production Sentry with full trace sampling; collect error events and transactions."""
-    events: list[dict] = []
-    transactions: list[dict] = []
-    monkeypatch.setenv("SENTRY_TRACES_SAMPLE_RATE", "1.0")
-    _init_local_sentry(monkeypatch, events, transactions)
-    try:
-        yield events, transactions
-    finally:
-        sentry_sdk.get_global_scope().set_client(None)
-
-
-@pytest.fixture
-def sentry_events(monkeypatch):
-    """Initialize the production Sentry configuration with a local transport."""
-    events: list[dict] = []
-    _init_local_sentry(monkeypatch, events, [])
-    sentry_sdk.get_isolation_scope().clear_breadcrumbs()
-    try:
-        yield events
-    finally:
-        sentry_sdk.get_isolation_scope().clear_breadcrumbs()
-        sentry_sdk.get_global_scope().set_client(None)
+from gg_api_core.sentry_integration import _MAX_SCRUB_DEPTH, _scrub_sentry_payload
+from tests.local_sentry import init_local_sentry
 
 
 class TestSentryPayloadScrubbing:
@@ -249,7 +182,7 @@ class TestSentryCaptureOwnership:
         events: list[dict] = []
         transactions: list[dict] = []
         monkeypatch.setenv("SENTRY_TRACES_SAMPLE_RATE", traces_sample_rate)
-        _init_local_sentry(monkeypatch, events, transactions)
+        init_local_sentry(monkeypatch, events, transactions)
         monkeypatch.setattr("gg_api_core.middleware.get_http_headers", lambda: {"x-request-id": "req-root"})
         canary = "pasted-secret-canary"
 
@@ -320,7 +253,7 @@ class TestMcpIntegrationActivation:
         monkeypatch.setattr(sentry_sdk.client._Client, "get_integration", lambda self, name_or_class: None)
         caplog.set_level(logging.WARNING, logger="gg_api_core.sentry_integration")
         try:
-            _init_local_sentry(monkeypatch, [], [])
+            init_local_sentry(monkeypatch, [], [])
         finally:
             sentry_sdk.get_global_scope().set_client(None)
 

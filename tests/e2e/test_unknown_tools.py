@@ -5,7 +5,6 @@ import logging
 import sentry_sdk
 
 from tests.e2e.harness import call_tool, tool_error_text
-from tests.test_sentry_logging import sentry_capture as sentry_capture
 
 
 async def test_unknown_tool_is_a_client_failure(sentry_capture, mcp_client, mock_token_scopes, caplog):

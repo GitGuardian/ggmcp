@@ -12,7 +12,6 @@ from mcp.types import METHOD_NOT_FOUND
 
 from gg_api_core.client import DownstreamUnauthorizedError, GitGuardianClient
 from tests.e2e.harness import call_tool, mcp_headers, rpc, rpc_result, tool_error_text, tool_output
-from tests.test_sentry_logging import sentry_capture as sentry_capture
 
 INCIDENT = {"id": 77, "status": "TRIGGERED"}
 

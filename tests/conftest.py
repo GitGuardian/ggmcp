@@ -3,9 +3,11 @@ from contextlib import ExitStack
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
+import sentry_sdk
 import structlog
 
 from gg_api_core.logging_config import _DEMOTED_LOGGERS
+from tests.local_sentry import init_local_sentry
 
 
 @pytest.fixture()
@@ -98,3 +100,41 @@ def restore_logging_configuration():
     root.setLevel(saved_root_level)
     for name, level in saved_levels.items():
         logging.getLogger(name).setLevel(level)
+
+
+@pytest.fixture
+def sentry_transactions(monkeypatch):
+    """Initialize production Sentry with full trace sampling and a local transport."""
+    transactions: list[dict] = []
+    monkeypatch.setenv("SENTRY_TRACES_SAMPLE_RATE", "1.0")
+    init_local_sentry(monkeypatch, [], transactions)
+    try:
+        yield transactions
+    finally:
+        sentry_sdk.get_global_scope().set_client(None)
+
+
+@pytest.fixture
+def sentry_capture(monkeypatch):
+    """Initialize production Sentry with full trace sampling; collect error events and transactions."""
+    events: list[dict] = []
+    transactions: list[dict] = []
+    monkeypatch.setenv("SENTRY_TRACES_SAMPLE_RATE", "1.0")
+    init_local_sentry(monkeypatch, events, transactions)
+    try:
+        yield events, transactions
+    finally:
+        sentry_sdk.get_global_scope().set_client(None)
+
+
+@pytest.fixture
+def sentry_events(monkeypatch):
+    """Initialize the production Sentry configuration with a local transport."""
+    events: list[dict] = []
+    init_local_sentry(monkeypatch, events, [])
+    sentry_sdk.get_isolation_scope().clear_breadcrumbs()
+    try:
+        yield events
+    finally:
+        sentry_sdk.get_isolation_scope().clear_breadcrumbs()
+        sentry_sdk.get_global_scope().set_client(None)
