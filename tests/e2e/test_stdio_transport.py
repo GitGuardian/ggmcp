@@ -12,11 +12,12 @@ import sys
 import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from typing import Any, Iterator, override
+from typing import Any, Iterator
 
 import pytest
 from fastmcp import Client
 from fastmcp.client.transports import StdioTransport
+from typing_extensions import override
 
 from tests.e2e.harness import token_info
 

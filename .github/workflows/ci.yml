@@ -9,6 +9,11 @@ on:
 permissions:
   contents: read
 
+# uv-managed CPython builds only: the runner's system Python would otherwise satisfy
+# .python-version and silently change with the runner image.
+env:
+  UV_PYTHON_PREFERENCE: only-managed
+
 jobs:
   lint:
     runs-on: ubuntu-latest
@@ -16,11 +21,6 @@ jobs:
 
     steps:
       - uses: actions/checkout@v7
-
-      - name: Set up Python
-        uses: actions/setup-python@v7
-        with:
-          python-version: '3.15'
 
       - name: Install uv
         uses: astral-sh/setup-uv@v10.3.3
@@ -51,11 +51,6 @@ jobs:
     steps:
       - uses: actions/checkout@v7
 
-      - name: Set up Python
-        uses: actions/setup-python@v7
-        with:
-          python-version: '3.15'
-
       - name: Install uv
         uses: astral-sh/setup-uv@v10.3.3
         with:
@@ -69,20 +64,21 @@ jobs:
 
   test:
     runs-on: ubuntu-latest
-    name: Run Tests
+    name: Run Tests (Python ${{ matrix.python-version }})
+    strategy:
+      fail-fast: false
+      matrix:
+        # Every version requires-python allows, up to the one in .python-version.
+        python-version: ["3.11", "3.12", "3.13", "3.14"]
 
     steps:
       - uses: actions/checkout@v7
-
-      - name: Set up Python
-        uses: actions/setup-python@v7
-        with:
-          python-version: '3.15'
 
       - name: Install uv
         uses: astral-sh/setup-uv@v10.3.3
         with:
           enable-cache: true
+          python-version: ${{ matrix.python-version }}
 
       - name: Install dependencies
         run: uv sync --frozen --all-groups
