@@ -49,7 +49,7 @@ dependencies = [
 
 [project.optional-dependencies]
 sentry = [
-    "sentry-sdk~=2.64",
+    "sentry-sdk~=3.0",
 ]
 
 [project.urls]
@@ -60,7 +60,7 @@ dev = [
     "pytest~=8.4",
     "pytest-asyncio~=1.2",
     "ruff~=0.14",
-    "sentry-sdk~=2.64",
+    "sentry-sdk~=3.0",
     "pyrefly>=1.1.1",
     "respx~=0.22",
     "pytest-socket~=0.7",
