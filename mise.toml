@@ -8,7 +8,7 @@ node = "latest"
 "pipx:pre-commit" = "latest"
 "pipx:ruff" = "latest"
 "pipx:ruff-lsp" = "latest"
-uv = "0.13.12"
+uv = "0.13.13"
 
 [env]
 _.python.venv = ".venv"
