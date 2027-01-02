@@ -646,15 +646,16 @@ class GitGuardianClient:
         if "params" in kwargs and kwargs["params"]:
             logger.debug(f"Request params: {kwargs['params']}")
 
-        headers = self._base_headers(privacy_mode=privacy_mode)
-
-        headers.update(kwargs.pop("headers", {}))
+        extra_headers = dict(kwargs.pop("headers", None) or {})
 
         max_retries = 3
         retry_count = 0
         timeout_retries = 0
 
         while retry_count <= max_retries:
+            headers = self._base_headers(privacy_mode=privacy_mode)
+            if extra_headers:
+                headers.update(extra_headers)
             try:
                 async with httpx.AsyncClient(follow_redirects=False, timeout=DEFAULT_HTTP_TIMEOUT) as client:
                     response = await _track_api_request(
