@@ -1,12 +1,17 @@
 import contextlib
 import json
 import os
+from pathlib import Path
+from typing import Any
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import httpx
 import pytest
+import respx
 
-from gg_api_core.client import GitGuardianClient
+from gg_api_core import client as client_module
+from gg_api_core import oauth
+from gg_api_core.client import DownstreamUnauthorizedError, GitGuardianClient
 from gg_api_core.host import SAAS_DOMAIN_SUFFIXES
 
 HONEYTOKEN_ID = "00000000-0000-4000-8000-000000000001"
@@ -251,6 +256,138 @@ class TestGitGuardianClient:
             assert result == expected_response
             assert result["id"] == "test_id"
             assert result["token"] == "AKIAXXXXXXXXXXXXXXXX"
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("call_kind", "extra_kwargs", "expected_custom", "expected_privacy"),
+        [
+            pytest.param("get", {}, None, "true", id="get-default-headers"),
+            pytest.param("get", {"headers": None}, None, "true", id="get-none-headers"),
+            pytest.param("get", {"headers": {"X-Custom": "keep-me"}}, "keep-me", "true", id="get-custom-headers"),
+            pytest.param("post", {"privacy_mode": False, "json": {"name": "decoy"}}, None, "false", id="post-write"),
+            pytest.param("list", {}, None, "true", id="list-endpoint"),
+        ],
+    )
+    async def test_401_refresh_rebuilds_authorization_header_on_retry(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        tmp_path: Path,
+        call_kind: str,
+        extra_kwargs: dict[str, Any],
+        expected_custom: str | None,
+        expected_privacy: str,
+    ):
+        """
+        GIVEN a single-tenant client with token refresh enabled and a revoked stored token
+        WHEN an API call gets 401 Invalid API key and refresh issues a new token
+        THEN the retry sends the refreshed Authorization header, keeps caller/privacy headers,
+        and leaves the newly saved token intact on disk
+        """
+        dashboard_url = "https://dashboard.gitguardian.com"
+        storage_cls = oauth.FileTokenStorage
+        token_file = tmp_path / "mcp_oauth_tokens.json"
+        monkeypatch.setattr(oauth, "FileTokenStorage", lambda: storage_cls(token_file=token_file))
+
+        old_token = "old_revoked_token"
+        new_token = "fresh_valid_token"
+        oauth.FileTokenStorage().save_token(dashboard_url, {"access_token": old_token})
+
+        async def fake_acquire(*, dashboard_url: str | None = None, public_api_url: str | None = None) -> str:
+            assert dashboard_url is not None
+            oauth.FileTokenStorage().save_token(dashboard_url, {"access_token": new_token})
+            return new_token
+
+        monkeypatch.setattr(client_module, "acquire_single_tenant_token", fake_acquire)
+
+        gg_client = GitGuardianClient(
+            gitguardian_url=dashboard_url,
+            personal_access_token=old_token,
+            allow_token_refresh=True,
+        )
+
+        seen_headers: list[httpx.Headers] = []
+
+        def handle(request: httpx.Request) -> httpx.Response:
+            seen_headers.append(request.headers)
+            if request.headers["Authorization"] != f"Token {new_token}":
+                return httpx.Response(401, json={"detail": "Invalid API key."})
+            if call_kind == "list":
+                return httpx.Response(200, json=[{"id": 1}])
+            return httpx.Response(200, json={"ok": True})
+
+        with respx.mock(base_url="https://api.gitguardian.com/v1") as router:
+            method = "POST" if call_kind == "post" else "GET"
+            router.request(method, "/test").mock(side_effect=handle)
+
+            if call_kind == "get":
+                result: Any = await gg_client._request_get("/test", **extra_kwargs)
+                assert result == {"ok": True}
+            elif call_kind == "post":
+                result = await gg_client._request_post("/test", **extra_kwargs)
+                assert result == {"ok": True}
+            else:
+                result = await gg_client._request_list("/test", **extra_kwargs)
+                assert result == {"data": [{"id": 1}], "cursor": None, "has_more": False}
+
+        assert [h["Authorization"] for h in seen_headers] == [f"Token {old_token}", f"Token {new_token}"]
+        assert [h["X-Privacy-Mode"] for h in seen_headers] == [expected_privacy, expected_privacy]
+        if expected_custom is not None:
+            assert [h.get("X-Custom") for h in seen_headers] == [expected_custom, expected_custom]
+        assert gg_client._oauth_token == new_token
+        assert oauth.FileTokenStorage().get_token(dashboard_url) == new_token
+
+    @pytest.mark.asyncio
+    async def test_401_refresh_stops_after_one_retry_when_refreshed_token_is_also_rejected(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        tmp_path: Path,
+    ):
+        """
+        GIVEN a single-tenant client whose refreshed token is also rejected with 401
+        WHEN an API call fails twice with Invalid API key
+        THEN the retry sends the refreshed token once, clears it, and raises DownstreamUnauthorizedError
+        """
+        dashboard_url = "https://dashboard.gitguardian.com"
+        storage_cls = oauth.FileTokenStorage
+        token_file = tmp_path / "mcp_oauth_tokens.json"
+        monkeypatch.setattr(oauth, "FileTokenStorage", lambda: storage_cls(token_file=token_file))
+
+        old_token = "old_revoked_token"
+        new_token = "still_invalid_token"
+        oauth.FileTokenStorage().save_token(dashboard_url, {"access_token": old_token})
+
+        acquire_calls = 0
+
+        async def fake_acquire(*, dashboard_url: str | None = None, public_api_url: str | None = None) -> str:
+            nonlocal acquire_calls
+            acquire_calls += 1
+            assert dashboard_url is not None
+            oauth.FileTokenStorage().save_token(dashboard_url, {"access_token": new_token})
+            return new_token
+
+        monkeypatch.setattr(client_module, "acquire_single_tenant_token", fake_acquire)
+
+        gg_client = GitGuardianClient(
+            gitguardian_url=dashboard_url,
+            personal_access_token=old_token,
+            allow_token_refresh=True,
+        )
+
+        seen_authorization: list[str] = []
+
+        def always_unauthorized(request: httpx.Request) -> httpx.Response:
+            seen_authorization.append(request.headers["Authorization"])
+            return httpx.Response(401, json={"detail": "Invalid API key."})
+
+        with respx.mock(base_url="https://api.gitguardian.com/v1") as router:
+            router.get("/test").mock(side_effect=always_unauthorized)
+            with pytest.raises(DownstreamUnauthorizedError):
+                await gg_client._request_get("/test")
+
+        assert acquire_calls == 1
+        assert seen_authorization == [f"Token {old_token}", f"Token {new_token}"]
+        assert gg_client._oauth_token is None
+        assert oauth.FileTokenStorage().get_token(dashboard_url) is None
 
 
 class TestGitGuardianClientURLs:

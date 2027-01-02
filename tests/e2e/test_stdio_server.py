@@ -221,6 +221,58 @@ class TestSingleTenantSelfHealing:
         assert seen_authorization == [f"Token {STDIO_PAT}", f"Token {STDIO_PAT}"]
         assert result.structured_content == {"incident": INCIDENT}
 
+    async def test_a_refreshed_oauth_token_is_sent_on_retry_and_kept_in_storage(
+        self,
+        stdio_env: None,
+        monkeypatch: pytest.MonkeyPatch,
+        gg_api: Any,
+        mock_token_scopes: Any,
+    ) -> None:
+        """
+        GIVEN a local OAuth stdio session holding a revoked stored token
+        WHEN a tool call gets GitGuardian's invalid-key 401 and OAuth issues a new token
+        THEN the retry sends the new token, the call succeeds, and the new token stays in storage
+        """
+        old_pat = "revoked-oauth-pat"
+        fresh_pat = "fresh-oauth-pat"
+        monkeypatch.delenv("GITGUARDIAN_PERSONAL_ACCESS_TOKEN")
+        monkeypatch.delenv("ENABLE_LOCAL_OAUTH")
+        oauth.FileTokenStorage().save_token(
+            "https://dashboard.gitguardian.com",
+            {"access_token": old_pat},
+        )
+
+        refresh_calls = 0
+
+        async def fake_oauth_flow(dashboard_url: str, _public_api_url: str) -> str:
+            nonlocal refresh_calls
+            refresh_calls += 1
+            oauth.FileTokenStorage().save_token(dashboard_url, {"access_token": fresh_pat})
+            return fresh_pat
+
+        monkeypatch.setattr(client_module, "_run_oauth_flow", fake_oauth_flow)
+
+        seen_authorization: list[str] = []
+
+        def require_fresh_token(request: httpx.Request) -> httpx.Response:
+            seen_authorization.append(request.headers["Authorization"])
+            if request.headers["Authorization"] != f"Token {fresh_pat}":
+                return httpx.Response(401, json={"detail": "Invalid API key."})
+            return httpx.Response(200, json=INCIDENT)
+
+        route = gg_api.get("/incidents/secrets/77").mock(side_effect=require_fresh_token)
+
+        async with Client(build_server()) as client:
+            first_result = await client.call_tool("get_internal_incident", {"incident_id": 77})
+            second_result = await client.call_tool("get_internal_incident", {"incident_id": 77})
+
+        assert refresh_calls == 1
+        assert route.call_count == 3
+        assert seen_authorization == [f"Token {old_pat}", f"Token {fresh_pat}", f"Token {fresh_pat}"]
+        assert first_result.structured_content == {"incident": INCIDENT}
+        assert second_result.structured_content == {"incident": INCIDENT}
+        assert oauth.FileTokenStorage().get_token("https://dashboard.gitguardian.com") == fresh_pat
+
 
 CONTRACT_KEYS = ("description", "inputSchema", "outputSchema", "annotations")
 
